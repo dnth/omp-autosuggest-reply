@@ -22,7 +22,9 @@ import {
 	CURSOR_MARKER,
 	Editor,
 	getKeybindings,
+	type KeyId,
 	matchesKey,
+	truncateToWidth,
 	visibleWidth,
 } from "@earendil-works/pi-tui";
 import { CustomEditor } from "@earendil-works/pi-coding-agent";
@@ -32,6 +34,7 @@ import {
 	buildMessages,
 	buildTranscript,
 	buildEnhanceRequest,
+	CURSOR_MARKER as NEXT_PROMPT_CURSOR_MARKER,
 	configureInteractively,
 	DEFAULT_ACCEPT_KEY,
 	DEFAULT_AUTO_SUGGEST,
@@ -50,6 +53,7 @@ import {
 	loadEffectiveConfig,
 	isKittyKeyRelease,
 	matchesAcceptKeyRaw,
+	matchesKey as localMatchesKey,
 	overlayGhost,
 	parseModelOption,
 	parseSuggestionBatch,
@@ -67,12 +71,14 @@ import {
 	SUGGESTION_BATCH_SIZE,
 	SYSTEM_PROMPT,
 	THINKING_OPTIONS,
+	truncateToWidth as localTruncateToWidth,
 	type BranchEntry,
 	type HostKind,
 	type NextPromptConfig,
 	type OmpCompletionModule,
 	type SuggestionCtx,
 	type SuggestionState,
+	visibleWidth as localVisibleWidth,
 } from "./next-prompt.ts";
 
 // ---------------------------------------------------------------------------
@@ -2283,6 +2289,11 @@ function makeOmpFake(opts: {
 	selectUnavailable?: boolean;
 	/** The constructed GhostEditor's tui.requestRender throws (ghost render pipeline fails). */
 	requestRenderThrows?: boolean;
+	/**
+	 * OMP 19 shape: `ui.composer.addKeyHandler` is the input surface, while
+	 * `onTerminalInput` and `setEditorComponent` are gone.
+	 */
+	composerOnly?: boolean;
 }): {
 	pi: import("@earendil-works/pi-coding-agent").ExtensionAPI;
 	ctx: unknown;
@@ -2294,6 +2305,15 @@ function makeOmpFake(opts: {
 		| undefined;
 	inputListeners: Array<(data: string) => { consume?: boolean } | undefined>;
 	deliverInput: (data: string) => void;
+	/** Deliver a decoded key through the composer hook(s); true when consumed. */
+	deliverKey: (id: string, raw: string) => boolean;
+	keyHandlers: Array<
+		(key: {
+			id: string;
+			raw: string;
+			kind: "press" | "repeat" | "release";
+		}) => boolean
+	>;
 	unsubInputCalls: number;
 	editor: import("@earendil-works/pi-tui").Editor;
 	calls: {
@@ -2352,6 +2372,13 @@ function makeOmpFake(opts: {
 		| undefined;
 	const inputListeners: Array<
 		(data: string) => { consume?: boolean } | undefined
+	> = [];
+	const keyHandlers: Array<
+		(key: {
+			id: string;
+			raw: string;
+			kind: "press" | "repeat" | "release";
+		}) => boolean
 	> = [];
 	let unsubInputCalls = 0;
 	let widgetContent: string[] | undefined;
@@ -2439,18 +2466,40 @@ function makeOmpFake(opts: {
 						: (opts.confirmResult ?? true);
 				return typeof result === "boolean" ? result : await result;
 			},
-			onTerminalInput: (
-				handler: (data: string) => { consume?: boolean } | undefined,
-			) => {
-				inputHandler = handler;
-				inputListeners.push(handler);
-				return () => {
-					const idx = inputListeners.indexOf(handler);
-					if (idx >= 0) inputListeners.splice(idx, 1);
-					if (inputHandler === handler) inputHandler = undefined;
-					unsubInputCalls += 1;
-				};
-			},
+			...(opts.composerOnly
+				? {
+						composer: {
+							addKeyHandler: (
+								handler: (key: {
+									id: string;
+									raw: string;
+									kind: "press" | "repeat" | "release";
+								}) => boolean,
+							) => {
+								keyHandlers.push(handler);
+								return () => {
+									const idx = keyHandlers.indexOf(handler);
+									if (idx >= 0) keyHandlers.splice(idx, 1);
+								};
+							},
+						},
+					}
+				: {
+						onTerminalInput: (
+							handler: (
+								data: string,
+							) => { consume?: boolean } | undefined,
+						) => {
+							inputHandler = handler;
+							inputListeners.push(handler);
+							return () => {
+								const idx = inputListeners.indexOf(handler);
+								if (idx >= 0) inputListeners.splice(idx, 1);
+								if (inputHandler === handler) inputHandler = undefined;
+								unsubInputCalls += 1;
+							};
+						},
+					}),
 			getEditorText: () => editorText,
 			setEditorText: (text: string) => {
 				editorText = text;
@@ -2462,32 +2511,45 @@ function makeOmpFake(opts: {
 			) => {
 				widgetContent = content;
 			},
-			// OMP shape: setEditorComponent exists, getEditorComponent does not.
-			setEditorComponent: (
-				factory:
-					| ((tui: unknown, theme: unknown, kb: unknown) => unknown)
-					| undefined,
-			) => {
-				editorComponentCalls += 1;
-				if (factory === undefined) {
-					// Restore the default editor (fallback / session reset).
-					editorComponentInstalled = false;
-					editorComponentRestores += 1;
-					return;
-				}
-				editorComponentInstalled = true;
-				factory(
-					{
-						requestRender: () => {
-							if (opts.requestRenderThrows) {
-								throw new Error("ghost render pipeline failed");
+			...(opts.composerOnly
+				? {}
+				: {
+						// OMP 18 shape: setEditorComponent exists, getEditorComponent does not.
+						setEditorComponent: (
+							factory:
+								| ((
+										tui: unknown,
+										theme: unknown,
+										kb: unknown,
+								  ) => unknown)
+								| undefined,
+						) => {
+							editorComponentCalls += 1;
+							if (factory === undefined) {
+								// Restore the default editor (fallback / session reset).
+								editorComponentInstalled = false;
+								editorComponentRestores += 1;
+								return;
 							}
+							editorComponentInstalled = true;
+							factory(
+								{
+									requestRender: () => {
+										if (opts.requestRenderThrows) {
+											throw new Error(
+												"ghost render pipeline failed",
+											);
+										}
+									},
+								} as unknown,
+								{
+									borderColor: (s: string) => s,
+									selectList: {},
+								} as unknown,
+								{ matches: () => false } as unknown,
+							);
 						},
-					} as unknown,
-					{ borderColor: (s: string) => s, selectList: {} } as unknown,
-					{ matches: () => false } as unknown,
-				);
-			},
+					}),
 		},
 		sessionManager: { getBranch: () => opts.branch ?? [] },
 	};
@@ -2535,6 +2597,15 @@ function makeOmpFake(opts: {
 				if (result?.consume) return;
 			}
 			editor.handleInput(data);
+		},
+		get keyHandlers() {
+			return keyHandlers;
+		},
+		deliverKey: (id: string, raw: string) => {
+			for (const handler of [...keyHandlers]) {
+				if (handler({ id, raw, kind: "press" })) return true;
+			}
+			return false;
 		},
 		get unsubInputCalls() {
 			return unsubInputCalls;
@@ -6002,8 +6073,168 @@ describe("enhance key encoding under enhanced keyboard protocols", () => {
 });
 
 // ---------------------------------------------------------------------------
-// Manual trigger (suggestKey + autoSuggest:false) — quota-saving mode
+// Host-independent helpers (OMP 19 cannot import pi-tui)
 // ---------------------------------------------------------------------------
+
+describe("host-independent width and key helpers", () => {
+	test("H1: CURSOR_MARKER matches pi-tui's marker byte for byte", () => {
+		expect(NEXT_PROMPT_CURSOR_MARKER).toBe(CURSOR_MARKER);
+	});
+
+	test("H2: visibleWidth agrees with pi-tui on styled, wide, and combining text", () => {
+		const corpus = [
+			"",
+			"plain",
+			"\x1b[31mred\x1b[0m",
+			"\x1b]8;;https://x\x07link\x1b]8;;\x07",
+			"日本語",
+			"👨‍👩‍👧",
+			"🇺🇸",
+			"⚡",
+			"café",
+			"e\u0301",
+			"\u200d\u200d",
+			"abc\tdef",
+		];
+		for (const text of corpus) {
+			expect(localVisibleWidth(text)).toBe(visibleWidth(text));
+		}
+	});
+
+	test("H3: truncateToWidth cuts at grapheme boundaries like pi-tui", () => {
+		const corpus = [
+			["abcdef", 3],
+			["日本語", 2],
+			["ab👨‍👩‍👧cd", 2],
+			["café", 4],
+			["plain", 0],
+		] as const;
+		for (const [text, width] of corpus) {
+			expect(localTruncateToWidth(text, width, "")).toBe(
+				truncateToWidth(text, width, "").replace(/\x1b\[[0-9;]*m$/, ""),
+			);
+		}
+	});
+
+	test("H4: local matchesKey agrees with pi-tui on terminal encodings in use", () => {
+		// Each pair is [raw input, key id]; both hosts must classify it the same
+		// way, because OMP 19 supplies ids while Pi/OMP 18 supply raw bytes.
+		const corpus: ReadonlyArray<readonly [string, string]> = [
+			["\r", "enter"],
+			["\n", "enter"],
+			["\x1bOM", "enter"],
+			["\x1b", "escape"],
+			["\t", "tab"],
+			["\x1b[Z", "shift+tab"],
+			["\x1b[A", "up"],
+			["\x1bOA", "up"],
+			["\x1b[1;5A", "ctrl+up"],
+			["\x1bOa", "ctrl+up"],
+			["\x1b[1;5:1A", "ctrl+up"],
+			["\x1b[1;5B", "ctrl+down"],
+			["\x1b[B", "down"],
+			["\x1b[1;5D", "ctrl+left"],
+			["\x1b[D", "left"],
+			["\x1b/", "alt+/"],
+			["\x1b[27;4;47~", "alt+?"],
+			["\x00", "ctrl+space"],
+			["\x1b ", "alt+space"],
+			["\x7f", "backspace"],
+			["\x08", "backspace"],
+			["\x7f", "ctrl+backspace"],
+			["\x03", "ctrl+c"],
+			["\x1b[99;5u", "ctrl+c"],
+			["\x02", "ctrl+b"],
+			["a", "a"],
+			["A", "shift+a"],
+			["\x1b[3~", "delete"],
+			["\x1b[5~", "pageUp"],
+			["\x1bOP", "f1"],
+			// Mismatches: the modifier or key must not be accepted.
+			["\x1b[A", "ctrl+up"],
+			["\x1b[1;2A", "ctrl+up"],
+			["\x1b[B", "ctrl+down"],
+			["x", "enter"],
+			["\x1b[27;4;63~", "alt+?"],
+		];
+		for (const [data, keyId] of corpus) {
+			expect({ data, keyId, match: localMatchesKey(data, keyId) }).toEqual({
+				data,
+				keyId,
+				match: matchesKey(data, keyId as KeyId),
+			});
+		}
+	});
+});
+
+describe("OMP 19 composer input surface", () => {
+	test("C1: composer key id accepts the suggestion without onTerminalInput", async () => {
+		const { fake } = await setupOmp({
+			branch: [userEntry("q"), assistantEntry("pick A or B?")],
+			composerOnly: true,
+			completeSimpleResults: [
+				{
+					content: [{ type: "text" as const, text: "A" }],
+					stopReason: "stop",
+				},
+			],
+		});
+		expect(fake.inputHandler).toBeUndefined();
+		expect(fake.keyHandlers).toHaveLength(1);
+		await fake.handlers.get("agent_end")!({}, fake.ctx);
+		expect(fake.widgetContent?.[0]).toContain("A");
+		expect(fake.deliverKey("enter", "\r")).toBe(true);
+		expect(fake.editorText).toBe("A");
+		expect(fake.widgetContent).toBeUndefined();
+	});
+
+	test("C2: composer right-arrow cycles the batch and release events are ignored", async () => {
+		const { fake } = await setupOmp({
+			branch: [userEntry("q"), assistantEntry("pick A or B?")],
+			composerOnly: true,
+			completeSimpleResults: [
+				{
+					content: [{ type: "text" as const, text: "A\nB" }],
+					stopReason: "stop",
+				},
+			],
+		});
+		await fake.handlers.get("agent_end")!({}, fake.ctx);
+		expect(fake.widgetContent?.[0]).toContain("A");
+		expect(fake.deliverKey("right", "\x1b[C")).toBe(true);
+		expect(fake.widgetContent?.[0]).toContain("B");
+		// A key release must not dismiss or consume.
+		const handler = fake.keyHandlers[0]!;
+		expect(handler({ id: "right", raw: "\x1b[C", kind: "release" })).toBe(
+			false,
+		);
+		expect(fake.widgetContent?.[0]).toContain("B");
+	});
+
+	test("C3: ghost render mode on a host without setEditorComponent falls back to the widget", async () => {
+		writeFileSync(
+			join(process.env.PI_CODING_AGENT_DIR!, "next-prompt.json"),
+			JSON.stringify({ enabled: true, renderMode: "ghost" }),
+		);
+		const { fake } = await setupOmp({
+			branch: [userEntry("q"), assistantEntry("pick A or B?")],
+			composerOnly: true,
+			completeSimpleResults: [
+				{
+					content: [{ type: "text" as const, text: "A" }],
+					stopReason: "stop",
+				},
+			],
+		});
+		expect(
+			fake.calls.notifies.some(
+				([message]) => message.includes("ghost mode is unavailable"),
+			),
+		).toBe(true);
+		await fake.handlers.get("agent_end")!({}, fake.ctx);
+		expect(fake.widgetContent?.[0]).toContain("A");
+	});
+});
 
 describe("manual trigger (suggestKey + autoSuggest)", () => {
 	const CTRL_DOWN = "\x1b[1;5B"; // ctrl+down, xterm modified-arrow form

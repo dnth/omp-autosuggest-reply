@@ -11,14 +11,17 @@
  *   - "widget": a colored below-editor line `↳ next: <suggestion>  (Enter · 1/3 ←→)`.
  *   - "ghost":  inline greyed ghost text in the input box after the caret.
  *   - "both":   inline ghost AND the below-editor line.
- * All three modes run on Pi and OMP. OMP has no editor-owner getter, so a ghost
- * failure there restores the default editor (Pi restores the captured prior
- * owner), and another custom-editor extension installed first in the same OMP
+ * All three render modes run on Pi and OMP 18. OMP 19 removed the custom-editor
+ * API, so `ghost`/`both` start as `widget` there with a one-time warning. On Pi
+ * a ghost failure restores the captured prior owner; OMP 18 restores the default
+ * editor, and another custom-editor extension installed first in the same OMP
  * session is not detected (last installer wins).
  *
- * The accept key (default `enter`, configurable) is handled via a GLOBAL
- * `ctx.ui.onTerminalInput` listener that swallows the key and fills the editor
- * via `ctx.ui.setEditorText` — editor-independent. Enter on an empty editor
+ * The accept key (default `enter`, configurable) is handled editor-independently:
+ * OMP 19 reports canonical key ids through `ctx.ui.composer.addKeyHandler`; Pi
+ * and OMP 18 register a global `ctx.ui.onTerminalInput` listener fed by the key
+ * matcher below. Both swallow the accept key and fill the editor via
+ * `ctx.ui.setEditorText`. Enter on an empty editor
  * with a visible suggestion fills the box and does not submit. While a
  * suggestion is showing and the editor is empty, left/right (or Alt+< / Alt+>)
  * wrap through that turn's batch (one model call, no extra fetches). A new
@@ -47,8 +50,12 @@
  *   - completion transport: Pi `modelRegistry.complete` vs OMP
  *     `completeSimple` from the remapped legacy pi-ai module + the registry's
  *     auth resolver;
- *   - editor ownership: Pi can capture/restore `getEditorComponent()`; OMP has
- *     no such API, hence the widget-only downgrade;
+ *   - editor ownership: Pi can capture/restore `getEditorComponent()`; OMP 18
+ *     has no such API, and OMP 19 removed custom editors entirely, hence the
+ *     widget fallback there;
+ *   - input surface: Pi and OMP 18 deliver raw terminal bytes
+ *     (`ctx.ui.onTerminalInput`); OMP 19 delivers decoded key ids
+ *     (`ctx.ui.composer.addKeyHandler`);
  *   - project trust: Pi gates project config on `isProjectTrusted()`; OMP has
  *     no project-trust API and follows the configuration loader default.
  *
@@ -67,23 +74,13 @@ import {
 } from "node:fs";
 import { dirname, join } from "node:path";
 
-import {
-	CONFIG_DIR_NAME,
-	CustomEditor,
-	getAgentDir,
-	type ExtensionAPI,
-	type ExtensionContext,
-	type KeybindingsManager,
-} from "@earendil-works/pi-coding-agent";
-import {
-	matchesKey,
-	CURSOR_MARKER,
-	truncateToWidth,
-	visibleWidth,
-	type EditorTheme,
-	type KeyId,
-	type TUI,
-} from "@earendil-works/pi-tui";
+// Namespace access, not named imports: OMP 19 still serves the legacy Pi module
+// (so CONFIG_DIR_NAME/getAgentDir resolve) but dropped the pi-tui component
+// re-exports, and a named import of a missing export fails Bun's static export
+// check at load time. Everything this extension uses beyond the two values is
+// type-only or feature-detected at runtime.
+import * as piCodingAgent from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import type {
 	Api,
 	AssistantMessage,
@@ -92,6 +89,833 @@ import type {
 	Model,
 	UserMessage,
 } from "@earendil-works/pi-ai";
+
+const { CONFIG_DIR_NAME, getAgentDir } = piCodingAgent;
+
+/**
+ * OMP 19 dropped the pi-tui component exports from its legacy Pi module, so the
+ * custom editor this extension subclasses may be absent. It is only needed for
+ * `ghost`/`both`; widget mode needs nothing from pi-tui. `undefined` on OMP 19+.
+ */
+// Unchecked cast: OMP 19 serves the same module without this export, and the
+// namespace's static type (Pi/18) cannot express "present on some hosts".
+const legacyCodingAgentExports = piCodingAgent as { CustomEditor?: unknown };
+const HostCustomEditor: unknown = legacyCodingAgentExports.CustomEditor;
+
+/**
+ * Cursor marker pi-tui emits in an editor's rendered lines. Copied value
+ * (pi-tui 0.84 `tui.ts`); the package itself can no longer be imported because
+ * OMP 19 rejects every pi-tui specifier at extension load time.
+ */
+export const CURSOR_MARKER = "\x1b_pi:c\x07";
+
+// ---------------------------------------------------------------------------
+// Terminal width (host-independent)
+// ---------------------------------------------------------------------------
+// Pi-tui's visibleWidth/truncateToWidth cannot be imported on OMP 19. These
+// cover the same job for our inputs, which are terminal-sanitized text (no
+// escape sequences) after sanitizeTerminalText().
+
+const graphemeSegmenter = new Intl.Segmenter(undefined, {
+	granularity: "grapheme",
+});
+
+/** Graphemes rendered in two terminal cells: CJK, Hangul, fullwidth, emoji. */
+const WIDE_GRAPHEME =
+	/[\u1100-\u115f\u2e80-\u303e\u3041-\u33ff\u3400-\u4dbf\u4e00-\u9fff\ua000-\ua4cf\uac00-\ud7a3\uf900-\ufaff\ufe10-\ufe19\ufe30-\ufe6f\uff00-\uff60\uffe0-\uffe6]|[\p{Emoji_Presentation}]|[\u{20000}-\u{3fffd}]/u;
+
+/** A grapheme made only of combining marks, joiners, or variation selectors. */
+const ZERO_WIDTH_GRAPHEME =
+	/^[\p{M}\u200b-\u200f\u2060-\u2064\u206a-\u206f\ufe00-\ufe0f\u{e0100}-\u{e01ef}]+$/u;
+
+function graphemeWidth(grapheme: string): number {
+	if (ZERO_WIDTH_GRAPHEME.test(grapheme)) return 0;
+	return WIDE_GRAPHEME.test(grapheme) ? 2 : 1;
+}
+
+/** Display width of sanitized text; tabs count as three columns (pi-tui). */
+export function visibleWidth(text: string): number {
+	if (text.length === 0) return 0;
+	let width = 0;
+	for (const { segment } of graphemeSegmenter.segment(
+		stripAnsi(text).replace(/\t/g, "   "),
+	)) {
+		width += graphemeWidth(segment);
+	}
+	return width;
+}
+
+/**
+ * Cut sanitized text to `maxWidth` columns at a grapheme boundary. `ellipsis`
+ * is appended when a cut happens and is itself included in the budget.
+ */
+export function truncateToWidth(
+	text: string,
+	maxWidth: number,
+	ellipsis = "",
+): string {
+	if (maxWidth <= 0) return "";
+	if (visibleWidth(text) <= maxWidth) return text;
+	const ellipsisWidth = visibleWidth(ellipsis);
+	if (ellipsisWidth >= maxWidth) {
+		return truncateToWidth(ellipsis, maxWidth);
+	}
+	let width = 0;
+	let out = "";
+	for (const { segment } of graphemeSegmenter.segment(text)) {
+		const next = graphemeWidth(segment);
+		if (width + next + ellipsisWidth > maxWidth) break;
+		out += segment;
+		width += next;
+	}
+	return `${out}${ellipsis}`;
+}
+
+// ---------------------------------------------------------------------------
+// Terminal key matching (host-independent)
+// ---------------------------------------------------------------------------
+// OMP 19 replaced raw terminal-input matching with the composer key hook
+// (`ctx.ui.composer.addKeyHandler`, which reports a canonical key id); hosts
+// without that hook (Pi 0.84, OMP 18) only deliver raw bytes. Since no pi-tui
+// import survives on OMP 19, the matcher those hosts need lives here: the
+// subset of pi-tui 0.84's `matchesKey` (MIT) this extension's config ids use.
+// `kittyProtocolActive` is assumed false, keeping the legacy escape forms a
+// terminal without the kitty protocol sends; protocol sequences always match.
+
+const KEY_MODIFIER = { shift: 1, alt: 2, ctrl: 4, super: 8 } as const;
+/** Caps Lock + Num Lock bits, present in kitty modifier values. */
+const KEY_LOCK_MASK = 64 + 128;
+const kittyProtocolActive = false;
+
+const KEY_CODEPOINTS = {
+	escape: 27,
+	tab: 9,
+	enter: 13,
+	space: 32,
+	backspace: 127,
+	kpEnter: 57414,
+} as const;
+
+const ARROW_CODEPOINTS = { up: -1, down: -2, right: -3, left: -4 } as const;
+
+const FUNCTIONAL_CODEPOINTS = {
+	delete: -10,
+	insert: -11,
+	pageUp: -12,
+	pageDown: -13,
+	home: -14,
+	end: -15,
+} as const;
+
+/** Kitty private-use codepoints → the equivalent functional key. */
+const KITTY_FUNCTIONAL_EQUIVALENTS = new Map<number, number>([
+	[57399, 48],
+	[57400, 49],
+	[57401, 50],
+	[57402, 51],
+	[57403, 52],
+	[57404, 53],
+	[57405, 54],
+	[57406, 55],
+	[57407, 56],
+	[57408, 57],
+	[57409, 46],
+	[57410, 47],
+	[57411, 42],
+	[57412, 45],
+	[57413, 43],
+	[57415, 61],
+	[57416, 44],
+	[57417, ARROW_CODEPOINTS.left],
+	[57418, ARROW_CODEPOINTS.right],
+	[57419, ARROW_CODEPOINTS.up],
+	[57420, ARROW_CODEPOINTS.down],
+	[57421, FUNCTIONAL_CODEPOINTS.pageUp],
+	[57422, FUNCTIONAL_CODEPOINTS.pageDown],
+	[57423, FUNCTIONAL_CODEPOINTS.home],
+	[57424, FUNCTIONAL_CODEPOINTS.end],
+	[57425, FUNCTIONAL_CODEPOINTS.insert],
+	[57426, FUNCTIONAL_CODEPOINTS.delete],
+]);
+
+/** Punctuation a key id may name directly (US layout). */
+const SYMBOL_KEYS: Record<string, true> = {
+	"`": true,
+	"-": true,
+	"=": true,
+	"[": true,
+	"]": true,
+	"\\": true,
+	";": true,
+	"'": true,
+	",": true,
+	".": true,
+	"/": true,
+	"!": true,
+	"@": true,
+	"#": true,
+	"$": true,
+	"%": true,
+	"^": true,
+	"&": true,
+	"*": true,
+	"(": true,
+	")": true,
+	"_": true,
+	"+": true,
+	"|": true,
+	"~": true,
+	"{": true,
+	"}": true,
+	":": true,
+	"<": true,
+	">": true,
+	"?": true,
+};
+
+const LEGACY_KEY_SEQUENCES: Record<string, readonly string[]> = {
+	up: ["\x1b[A", "\x1bOA"],
+	down: ["\x1b[B", "\x1bOB"],
+	right: ["\x1b[C", "\x1bOC"],
+	left: ["\x1b[D", "\x1bOD"],
+	home: ["\x1b[H", "\x1bOH", "\x1b[1~", "\x1b[7~"],
+	end: ["\x1b[F", "\x1bOF", "\x1b[4~", "\x1b[8~"],
+	insert: ["\x1b[2~"],
+	delete: ["\x1b[3~"],
+	pageUp: ["\x1b[5~", "\x1b[[5~"],
+	pageDown: ["\x1b[6~", "\x1b[[6~"],
+	clear: ["\x1b[E", "\x1bOE"],
+	f1: ["\x1bOP", "\x1b[11~", "\x1b[[A"],
+	f2: ["\x1bOQ", "\x1b[12~", "\x1b[[B"],
+	f3: ["\x1bOR", "\x1b[13~", "\x1b[[C"],
+	f4: ["\x1bOS", "\x1b[14~", "\x1b[[D"],
+	f5: ["\x1b[15~", "\x1b[[E"],
+	f6: ["\x1b[17~"],
+	f7: ["\x1b[18~"],
+	f8: ["\x1b[19~"],
+	f9: ["\x1b[20~"],
+	f10: ["\x1b[21~"],
+	f11: ["\x1b[23~"],
+	f12: ["\x1b[24~"],
+};
+
+const LEGACY_SHIFT_SEQUENCES: Record<string, readonly string[]> = {
+	up: ["\x1b[a"],
+	down: ["\x1b[b"],
+	right: ["\x1b[c"],
+	left: ["\x1b[d"],
+	clear: ["\x1b[e"],
+	insert: ["\x1b[2$"],
+	delete: ["\x1b[3$"],
+	pageUp: ["\x1b[5$"],
+	pageDown: ["\x1b[6$"],
+	home: ["\x1b[7$"],
+	end: ["\x1b[8$"],
+};
+
+const LEGACY_CTRL_SEQUENCES: Record<string, readonly string[]> = {
+	up: ["\x1bOa"],
+	down: ["\x1bOb"],
+	right: ["\x1bOc"],
+	left: ["\x1bOd"],
+	clear: ["\x1bOe"],
+	insert: ["\x1b[2^"],
+	delete: ["\x1b[3^"],
+	pageUp: ["\x1b[5^"],
+	pageDown: ["\x1b[6^"],
+	home: ["\x1b[7^"],
+	end: ["\x1b[8^"],
+};
+
+interface ParsedKeyId {
+	key: string;
+	ctrl: boolean;
+	shift: boolean;
+	alt: boolean;
+	super: boolean;
+}
+
+interface ParsedKittySequence {
+	codepoint: number;
+	baseLayoutKey?: number;
+	modifier: number;
+}
+
+function parseKeyId(keyId: string): ParsedKeyId | null {
+	const parts = keyId.toLowerCase().split("+");
+	const key = parts[parts.length - 1];
+	if (!key) return null;
+	return {
+		key,
+		ctrl: parts.includes("ctrl"),
+		shift: parts.includes("shift"),
+		alt: parts.includes("alt"),
+		super: parts.includes("super"),
+	};
+}
+
+function normalizeKittyFunctionalCodepoint(codepoint: number): number {
+	return KITTY_FUNCTIONAL_EQUIVALENTS.get(codepoint) ?? codepoint;
+}
+
+function normalizeShiftedLetterIdentityCodepoint(
+	codepoint: number,
+	modifier: number,
+): number {
+	const effectiveModifier = modifier & ~KEY_LOCK_MASK;
+	if (
+		(effectiveModifier & KEY_MODIFIER.shift) !== 0 &&
+		codepoint >= 65 &&
+		codepoint <= 90
+	) {
+		return codepoint + 32;
+	}
+	return codepoint;
+}
+
+function parseKittySequence(data: string): ParsedKittySequence | null {
+	// CSI-u: ESC [ codepoint(:shifted)?(:base)? (;modifier)? (:event)? u
+	const csiU = /^\x1b\[(\d+)(?::(\d*))?(?::(\d+))?(?:;(\d+))?(?::(\d+))?u$/.exec(
+		data,
+	);
+	if (csiU) {
+		return {
+			codepoint: Number.parseInt(csiU[1]!, 10),
+			baseLayoutKey: csiU[3] ? Number.parseInt(csiU[3], 10) : undefined,
+			modifier:
+				(csiU[4] ? Number.parseInt(csiU[4], 10) : 1) - 1,
+		};
+	}
+	// Modified arrows: ESC [ 1 ; modifier (:event) ? A/B/C/D
+	const arrow = /^\x1b\[1;(\d+)(?::\d+)?([ABCD])$/.exec(data);
+	if (arrow) {
+		const arrowCodes: Record<string, number> = {
+			A: ARROW_CODEPOINTS.up,
+			B: ARROW_CODEPOINTS.down,
+			C: ARROW_CODEPOINTS.right,
+			D: ARROW_CODEPOINTS.left,
+		};
+		return {
+			codepoint: arrowCodes[arrow[2]!]!,
+			modifier: Number.parseInt(arrow[1]!, 10) - 1,
+		};
+	}
+	// Functional keys: ESC [ num (; modifier)? (:event)? ~
+	const functional = /^\x1b\[(\d+)(?:;(\d+))?(?::\d+)?~$/.exec(data);
+	if (functional) {
+		const functionalCodes: Record<number, number> = {
+			2: FUNCTIONAL_CODEPOINTS.insert,
+			3: FUNCTIONAL_CODEPOINTS.delete,
+			5: FUNCTIONAL_CODEPOINTS.pageUp,
+			6: FUNCTIONAL_CODEPOINTS.pageDown,
+			7: FUNCTIONAL_CODEPOINTS.home,
+			8: FUNCTIONAL_CODEPOINTS.end,
+		};
+		const codepoint = functionalCodes[Number.parseInt(functional[1]!, 10)];
+		if (codepoint !== undefined) {
+			return {
+				codepoint,
+				modifier: (functional[2]
+					? Number.parseInt(functional[2], 10)
+					: 1) - 1,
+			};
+		}
+	}
+	// Modified home/end: ESC [ 1 ; modifier (:event) ? H/F
+	const homeEnd = /^\x1b\[1;(\d+)(?::\d+)?([HF])$/.exec(data);
+	if (homeEnd) {
+		return {
+			codepoint:
+				homeEnd[2] === "H"
+					? FUNCTIONAL_CODEPOINTS.home
+					: FUNCTIONAL_CODEPOINTS.end,
+			modifier: Number.parseInt(homeEnd[1]!, 10) - 1,
+		};
+	}
+	return null;
+}
+
+function matchesKittySequence(
+	data: string,
+	expectedCodepoint: number,
+	expectedModifier: number,
+): boolean {
+	const parsed = parseKittySequence(data);
+	if (!parsed) return false;
+	const actualMod = parsed.modifier & ~KEY_LOCK_MASK;
+	const expectedMod = expectedModifier & ~KEY_LOCK_MASK;
+	if (actualMod !== expectedMod) return false;
+	const normalizedCodepoint = normalizeShiftedLetterIdentityCodepoint(
+		normalizeKittyFunctionalCodepoint(parsed.codepoint),
+		parsed.modifier,
+	);
+	const normalizedExpectedCodepoint = normalizeShiftedLetterIdentityCodepoint(
+		normalizeKittyFunctionalCodepoint(expectedCodepoint),
+		expectedModifier,
+	);
+	if (normalizedCodepoint === normalizedExpectedCodepoint) return true;
+	// Non-Latin layouts may report the PC-101 base key as well; trust it only
+	// when the reported codepoint is not itself a known letter or symbol.
+	if (parsed.baseLayoutKey === expectedCodepoint) {
+		const isLatinLetter =
+			normalizedCodepoint >= 97 && normalizedCodepoint <= 122;
+		const isKnownSymbol = Object.hasOwn(
+			SYMBOL_KEYS,
+			String.fromCharCode(normalizedCodepoint),
+		);
+		if (!isLatinLetter && !isKnownSymbol) return true;
+	}
+	return false;
+}
+
+function parseModifyOtherKeysSequence(
+	data: string,
+): { codepoint: number; modifier: number } | null {
+	const match = /^\x1b\[27;(\d+);(\d+)~$/.exec(data);
+	if (!match) return null;
+	return {
+		codepoint: Number.parseInt(match[2]!, 10),
+		modifier: Number.parseInt(match[1]!, 10) - 1,
+	};
+}
+
+function matchesModifyOtherKeys(
+	data: string,
+	expectedKeycode: number,
+	expectedModifier: number,
+): boolean {
+	const parsed = parseModifyOtherKeysSequence(data);
+	if (!parsed) return false;
+	return (
+		parsed.codepoint === expectedKeycode &&
+		parsed.modifier === expectedModifier
+	);
+}
+
+/** Raw 0x08 is Ctrl+Backspace on Windows Terminal and plain Backspace elsewhere. */
+function matchesRawBackspace(data: string, expectedModifier: number): boolean {
+	if (data === "\x7f") return expectedModifier === 0;
+	if (data !== "\x08") return false;
+	const windowsTerminal =
+		Boolean(process.env.WT_SESSION) &&
+		!process.env.SSH_CONNECTION &&
+		!process.env.SSH_CLIENT &&
+		!process.env.SSH_TTY;
+	return windowsTerminal
+		? expectedModifier === KEY_MODIFIER.ctrl
+		: expectedModifier === 0;
+}
+
+function rawCtrlChar(key: string): string | null {
+	const char = key.toLowerCase();
+	const code = char.charCodeAt(0);
+	if (
+		(code >= 97 && code <= 122) ||
+		char === "[" ||
+		char === "\\" ||
+		char === "]" ||
+		char === "_"
+	) {
+		return String.fromCharCode(code & 0x1f);
+	}
+	if (char === "-") return String.fromCharCode(31);
+	return null;
+}
+
+function isDigitKey(key: string): boolean {
+	return key >= "0" && key <= "9";
+}
+
+function matchesPrintableModifyOtherKeys(
+	data: string,
+	expectedKeycode: number,
+	expectedModifier: number,
+): boolean {
+	if (expectedModifier === 0) return false;
+	const parsed = parseModifyOtherKeysSequence(data);
+	if (!parsed || parsed.modifier !== expectedModifier) return false;
+	return (
+		normalizeShiftedLetterIdentityCodepoint(
+			parsed.codepoint,
+			parsed.modifier,
+		) ===
+		normalizeShiftedLetterIdentityCodepoint(
+			expectedKeycode,
+			expectedModifier,
+		)
+	);
+}
+
+function matchesLegacySequence(data: string, key: string): boolean {
+	return (LEGACY_KEY_SEQUENCES[key] ?? []).includes(data);
+}
+
+function matchesLegacyModifierSequence(
+	data: string,
+	key: string,
+	modifier: number,
+): boolean {
+	if (modifier === KEY_MODIFIER.shift) {
+		return (LEGACY_SHIFT_SEQUENCES[key] ?? []).includes(data);
+	}
+	if (modifier === KEY_MODIFIER.ctrl) {
+		return (LEGACY_CTRL_SEQUENCES[key] ?? []).includes(data);
+	}
+	return false;
+}
+
+/** Match raw terminal input against a pi-tui-style key id ("ctrl+up"). */
+export function matchesKey(data: string, keyId: string): boolean {
+	const parsed = parseKeyId(keyId);
+	if (!parsed) return false;
+	const { key, ctrl, shift, alt, super: superModifier } = parsed;
+	let modifier = 0;
+	if (shift) modifier |= KEY_MODIFIER.shift;
+	if (alt) modifier |= KEY_MODIFIER.alt;
+	if (ctrl) modifier |= KEY_MODIFIER.ctrl;
+	if (superModifier) modifier |= KEY_MODIFIER.super;
+
+	switch (key) {
+		case "escape":
+		case "esc":
+			if (modifier !== 0) return false;
+			return (
+				data === "\x1b" ||
+				matchesKittySequence(data, KEY_CODEPOINTS.escape, 0) ||
+				matchesModifyOtherKeys(data, KEY_CODEPOINTS.escape, 0)
+			);
+		case "space":
+			if (!kittyProtocolActive) {
+				if (modifier === KEY_MODIFIER.ctrl && data === "\x00") return true;
+				if (modifier === KEY_MODIFIER.alt && data === "\x1b ") return true;
+			}
+			if (modifier === 0) {
+				return (
+					data === " " ||
+					matchesKittySequence(data, KEY_CODEPOINTS.space, 0) ||
+					matchesModifyOtherKeys(data, KEY_CODEPOINTS.space, 0)
+				);
+			}
+			return (
+				matchesKittySequence(data, KEY_CODEPOINTS.space, modifier) ||
+				matchesModifyOtherKeys(data, KEY_CODEPOINTS.space, modifier)
+			);
+		case "tab":
+			if (modifier === KEY_MODIFIER.shift) {
+				return (
+					data === "\x1b[Z" ||
+					matchesKittySequence(
+						data,
+						KEY_CODEPOINTS.tab,
+						KEY_MODIFIER.shift,
+					) ||
+					matchesModifyOtherKeys(
+						data,
+						KEY_CODEPOINTS.tab,
+						KEY_MODIFIER.shift,
+					)
+				);
+			}
+			if (modifier === 0) {
+				return (
+					data === "\t" ||
+					matchesKittySequence(data, KEY_CODEPOINTS.tab, 0)
+				);
+			}
+			return (
+				matchesKittySequence(data, KEY_CODEPOINTS.tab, modifier) ||
+				matchesModifyOtherKeys(data, KEY_CODEPOINTS.tab, modifier)
+			);
+		case "enter":
+		case "return":
+			if (modifier === KEY_MODIFIER.shift) {
+				if (
+					matchesKittySequence(
+						data,
+						KEY_CODEPOINTS.enter,
+						KEY_MODIFIER.shift,
+					) ||
+					matchesKittySequence(
+						data,
+						KEY_CODEPOINTS.kpEnter,
+						KEY_MODIFIER.shift,
+					)
+				) {
+					return true;
+				}
+				if (
+					matchesModifyOtherKeys(
+						data,
+						KEY_CODEPOINTS.enter,
+						KEY_MODIFIER.shift,
+					)
+				) {
+					return true;
+				}
+				if (kittyProtocolActive) {
+					return data === "\x1b\r" || data === "\n";
+				}
+				return false;
+			}
+			if (modifier === KEY_MODIFIER.alt) {
+				if (
+					matchesKittySequence(
+						data,
+						KEY_CODEPOINTS.enter,
+						KEY_MODIFIER.alt,
+					) ||
+					matchesKittySequence(
+						data,
+						KEY_CODEPOINTS.kpEnter,
+						KEY_MODIFIER.alt,
+					)
+				) {
+					return true;
+				}
+				if (
+					matchesModifyOtherKeys(
+						data,
+						KEY_CODEPOINTS.enter,
+						KEY_MODIFIER.alt,
+					)
+				) {
+					return true;
+				}
+				if (!kittyProtocolActive) return data === "\x1b\r";
+				return false;
+			}
+			if (modifier === 0) {
+				return (
+					data === "\r" ||
+					(!kittyProtocolActive && data === "\n") ||
+					data === "\x1bOM" ||
+					matchesKittySequence(data, KEY_CODEPOINTS.enter, 0) ||
+					matchesKittySequence(data, KEY_CODEPOINTS.kpEnter, 0)
+				);
+			}
+			return (
+				matchesKittySequence(data, KEY_CODEPOINTS.enter, modifier) ||
+				matchesKittySequence(data, KEY_CODEPOINTS.kpEnter, modifier) ||
+				matchesModifyOtherKeys(data, KEY_CODEPOINTS.enter, modifier)
+			);
+		case "backspace":
+			if (modifier === KEY_MODIFIER.alt) {
+				if (data === "\x1b\x7f" || data === "\x1b\b") return true;
+				return (
+					matchesKittySequence(
+						data,
+						KEY_CODEPOINTS.backspace,
+						KEY_MODIFIER.alt,
+					) ||
+					matchesModifyOtherKeys(
+						data,
+						KEY_CODEPOINTS.backspace,
+						KEY_MODIFIER.alt,
+					)
+				);
+			}
+			if (modifier === KEY_MODIFIER.ctrl) {
+				if (matchesRawBackspace(data, KEY_MODIFIER.ctrl)) return true;
+				return (
+					matchesKittySequence(
+						data,
+						KEY_CODEPOINTS.backspace,
+						KEY_MODIFIER.ctrl,
+					) ||
+					matchesModifyOtherKeys(
+						data,
+						KEY_CODEPOINTS.backspace,
+						KEY_MODIFIER.ctrl,
+					)
+				);
+			}
+			if (modifier === 0) {
+				return (
+					matchesRawBackspace(data, 0) ||
+					matchesKittySequence(data, KEY_CODEPOINTS.backspace, 0) ||
+					matchesModifyOtherKeys(data, KEY_CODEPOINTS.backspace, 0)
+				);
+			}
+			return (
+				matchesKittySequence(
+					data,
+					KEY_CODEPOINTS.backspace,
+					modifier,
+				) ||
+				matchesModifyOtherKeys(
+					data,
+					KEY_CODEPOINTS.backspace,
+					modifier,
+				)
+			);
+		case "insert":
+		case "delete":
+		case "home":
+		case "end":
+		case "pageup":
+		case "pagedown": {
+			const functionalKey =
+				key === "pageup"
+					? "pageUp"
+					: key === "pagedown"
+						? "pageDown"
+						: key;
+			const codepoint = FUNCTIONAL_CODEPOINTS[
+				functionalKey as keyof typeof FUNCTIONAL_CODEPOINTS
+			];
+			if (modifier === 0) {
+				return (
+					matchesLegacySequence(data, functionalKey) ||
+					matchesKittySequence(data, codepoint, 0)
+				);
+			}
+			if (matchesLegacyModifierSequence(data, functionalKey, modifier)) {
+				return true;
+			}
+			return matchesKittySequence(data, codepoint, modifier);
+		}
+		case "clear":
+			if (modifier === 0) return matchesLegacySequence(data, "clear");
+			return matchesLegacyModifierSequence(data, "clear", modifier);
+		case "up":
+		case "down":
+		case "left":
+		case "right": {
+			const codepoint = ARROW_CODEPOINTS[key];
+			const legacyName = key;
+			if (modifier === KEY_MODIFIER.alt) {
+				if (key === "up" && data === "\x1bp") return true;
+				if (key === "down" && data === "\x1bn") return true;
+				if (key === "left") {
+					return (
+						data === "\x1b[1;3D" ||
+						(!kittyProtocolActive && data === "\x1bB") ||
+						data === "\x1bb" ||
+						matchesKittySequence(data, codepoint, KEY_MODIFIER.alt)
+					);
+				}
+				if (key === "right") {
+					return (
+						data === "\x1b[1;3C" ||
+						(!kittyProtocolActive && data === "\x1bF") ||
+						data === "\x1bf" ||
+						matchesKittySequence(data, codepoint, KEY_MODIFIER.alt)
+					);
+				}
+				return matchesKittySequence(data, codepoint, KEY_MODIFIER.alt);
+			}
+			if (key === "left" && modifier === KEY_MODIFIER.ctrl) {
+				return (
+					data === "\x1b[1;5D" ||
+					matchesLegacyModifierSequence(data, legacyName, modifier) ||
+					matchesKittySequence(data, codepoint, modifier)
+				);
+			}
+			if (key === "right" && modifier === KEY_MODIFIER.ctrl) {
+				return (
+					data === "\x1b[1;5C" ||
+					matchesLegacyModifierSequence(data, legacyName, modifier) ||
+					matchesKittySequence(data, codepoint, modifier)
+				);
+			}
+			if (modifier === 0) {
+				return (
+					matchesLegacySequence(data, legacyName) ||
+					matchesKittySequence(data, codepoint, 0)
+				);
+			}
+			if (matchesLegacyModifierSequence(data, legacyName, modifier)) {
+				return true;
+			}
+			return matchesKittySequence(data, codepoint, modifier);
+		}
+		case "f1":
+		case "f2":
+		case "f3":
+		case "f4":
+		case "f5":
+		case "f6":
+		case "f7":
+		case "f8":
+		case "f9":
+		case "f10":
+		case "f11":
+		case "f12":
+			return modifier === 0 && matchesLegacySequence(data, key);
+		default:
+			break;
+	}
+	// Single letters, digits, and symbols.
+	if (
+		key.length === 1 &&
+		((key >= "a" && key <= "z") ||
+			isDigitKey(key) ||
+			Object.hasOwn(SYMBOL_KEYS, key))
+	) {
+		const codepoint = key.charCodeAt(0);
+		const rawCtrl = rawCtrlChar(key);
+		const isLetter = key >= "a" && key <= "z";
+		const isDigit = isDigitKey(key);
+		if (
+			modifier === KEY_MODIFIER.ctrl + KEY_MODIFIER.alt &&
+			!kittyProtocolActive &&
+			rawCtrl
+		) {
+			if (data === `\x1b${rawCtrl}`) return true;
+		}
+		if (
+			modifier === KEY_MODIFIER.alt &&
+			!kittyProtocolActive &&
+			(isLetter || isDigit || Object.hasOwn(SYMBOL_KEYS, key))
+		) {
+			if (data === `\x1b${key}`) return true;
+		}
+		if (modifier === KEY_MODIFIER.ctrl) {
+			if (rawCtrl && data === rawCtrl) return true;
+			return (
+				matchesKittySequence(data, codepoint, KEY_MODIFIER.ctrl) ||
+				matchesPrintableModifyOtherKeys(
+					data,
+					codepoint,
+					KEY_MODIFIER.ctrl,
+				)
+			);
+		}
+		if (modifier === KEY_MODIFIER.shift + KEY_MODIFIER.ctrl) {
+			return (
+				matchesKittySequence(
+					data,
+					codepoint,
+					KEY_MODIFIER.shift + KEY_MODIFIER.ctrl,
+				) ||
+				matchesPrintableModifyOtherKeys(
+					data,
+					codepoint,
+					KEY_MODIFIER.shift + KEY_MODIFIER.ctrl,
+				)
+			);
+		}
+		if (modifier === KEY_MODIFIER.shift) {
+			if (isLetter && data === key.toUpperCase()) return true;
+			return (
+				matchesKittySequence(data, codepoint, KEY_MODIFIER.shift) ||
+				matchesPrintableModifyOtherKeys(
+					data,
+					codepoint,
+					KEY_MODIFIER.shift,
+				)
+			);
+		}
+		if (modifier !== 0) {
+			return (
+				matchesKittySequence(data, codepoint, modifier) ||
+				matchesPrintableModifyOtherKeys(data, codepoint, modifier)
+			);
+		}
+		return data === key || matchesKittySequence(data, codepoint, 0);
+	}
+	return false;
+}
 
 // ---------------------------------------------------------------------------
 // Types
@@ -1420,12 +2244,12 @@ export function overlayGhost(
 	return result;
 }
 
-/** Strip ANSI escape sequences for width measurement. */
+/** Strip ANSI/OSC/APC escape sequences and the cursor marker for width measurement. */
 function stripAnsi(s: string): string {
-	// eslint-disable-next-line no-control-regex
 	return s
-		.replace(/\x1b\[[0-9;]*[A-Za-z]/g, "")
-		.replace(/\x1b[2-]m/g, "")
+		.replace(/\x1b\[[0-9;:?]*[ -/]*[@-~]/g, "")
+		.replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, "")
+		.replace(/\x1b[_^P][^\x07\x1b]*(?:\x07|\x1b\\)/g, "")
 		.replace(CURSOR_MARKER, "");
 }
 
@@ -1927,11 +2751,17 @@ export function revertEnhance(
  * Editor-independent via ctx.ui.onTerminalInput. The same policy is also used
  * by GhostEditor as an editor-local fallback because OMP versions can dispatch
  * custom-editor input without invoking the extension's global listener.
+ *
+ * `canonicalKeyId` returns the host-decoded canonical id for this dispatch
+ * (OMP 19's composer key hook). When present it is authoritative; the raw
+ * matcher still runs so a host that reports a sequence the id misses keeps
+ * working.
  */
 function makeInputHandler(
 	state: SuggestionState,
 	enhance?: EnhanceController,
 	recordGlobalInput = true,
+	canonicalKeyId?: () => string | undefined,
 ): (data: string) => { consume?: boolean } | undefined {
 	const checkEnhanceEdit = () => {
 		if (!enhance) return;
@@ -1949,6 +2779,9 @@ function makeInputHandler(
 			state.globalInputData = data;
 			state.globalInputGeneration = state.inputGeneration;
 		};
+		/** Canonical host id wins; the raw matcher covers hosts without ids. */
+		const matchesConfiguredKey = (configured: string): boolean =>
+			configured === canonicalKeyId?.() || matchesKey(data, configured);
 
 		// Kitty protocol sends press then release. Release is not a real edit.
 		if (isKittyKeyRelease(data)) return undefined;
@@ -1961,7 +2794,7 @@ function makeInputHandler(
 		// suggestion input generation so cursor movement preserves the cycle.
 		if (enhance?.enabled) {
 			if (
-				matchesKey(data, enhance.key as KeyId) ||
+				matchesConfiguredKey(enhance.key) ||
 				matchesAcceptKeyRaw(data, enhance.key)
 			) {
 				handleEnhanceKey(state, enhance);
@@ -1976,7 +2809,7 @@ function makeInputHandler(
 		}
 
 		const isAcceptKey =
-			matchesKey(data, state.acceptKey as KeyId) ||
+			matchesConfiguredKey(state.acceptKey) ||
 			matchesAcceptKeyRaw(data, state.acceptKey);
 		const editorTextBefore = state.getEditorText();
 
@@ -2018,7 +2851,7 @@ function makeInputHandler(
 		// accept/carousel so a shared key still accepts first while a
 		// suggestion is showing; a distinct key recomputes over it.
 		if (
-			(matchesKey(data, state.suggestKey as KeyId) ||
+			(matchesConfiguredKey(state.suggestKey) ||
 				matchesAcceptKeyRaw(data, state.suggestKey)) &&
 			state.isIdleGetter() &&
 			editorTextBefore.length === 0
@@ -2134,20 +2967,61 @@ export function buildEnhanceRequest(
 // ---------------------------------------------------------------------------
 // Ghost editor (inline overlay mode — renderMode: "ghost")
 // ---------------------------------------------------------------------------
-// A render-only CustomEditor that overlays the current suggestion
+// A render-only editor that overlays the current suggestion
 // (state.suggestion) as greyed inline text after the caret via overlayGhost().
 // Acceptance/dismissal is normally handled by the global onTerminalInput
 // handler; GhostEditor repeats that policy only when OMP bypasses the listener.
 // resetExtensionUI on reload/switch is followed by a fresh session_start that
 // re-installs it (no per-settle re-installation — F-05).
 
-class GhostEditor extends CustomEditor {
+/** The only TUI capability the ghost repaint path needs. */
+interface GhostHostTui {
+	requestRender(force?: boolean): void;
+}
+
+/** The editor surface GhostEditor extends; pi-tui's Editor satisfies it. */
+interface GhostEditorBase {
+	tui?: GhostHostTui;
+	focused: boolean;
+	getText(): string;
+	setText(text: string): void;
+	render(width: number): readonly string[];
+	handleInput(data: string): void;
+}
+
+type GhostEditorCtor = new (
+	tui: unknown,
+	theme: unknown,
+	keybindings: unknown,
+) => GhostEditorBase;
+
+/**
+ * Stand-in base on hosts that dropped the custom-editor API (OMP 19): the class
+ * still loads and typechecks, but `ctx.ui.setEditorComponent` is absent so it is
+ * never constructed there. Ghost mode falls back to the widget instead.
+ */
+class NoCustomEditorBase {
+	tui?: GhostHostTui;
+	constructor(..._args: readonly unknown[]) {}
+	render(_width: number): readonly string[] {
+		return [];
+	}
+	handleInput(_data: string): void {}
+}
+
+const ghostEditorBaseCtor: GhostEditorCtor =
+	typeof HostCustomEditor === "function"
+		? (HostCustomEditor as GhostEditorCtor)
+		: (NoCustomEditorBase as unknown as GhostEditorCtor);
+
+class GhostEditor extends ghostEditorBaseCtor {
+	declare tui?: GhostHostTui;
 	private suggestionState: SuggestionState;
 	private enhance: EnhanceController | undefined;
 	constructor(
-		tui: TUI,
-		theme: EditorTheme,
-		keybindings: KeybindingsManager,
+		tui: unknown,
+		theme: unknown,
+		keybindings: unknown,
 		state: SuggestionState,
 		enhance?: EnhanceController,
 	) {
@@ -2157,7 +3031,7 @@ class GhostEditor extends CustomEditor {
 		// `instanceof` probe that can miss depending on module identity —
 		// without it, requestGhostRender silently no-ops and the ghost never
 		// repaints after a re-arm.
-		this.tui = tui;
+		this.tui = tui as GhostHostTui;
 		this.suggestionState = state;
 		this.enhance = enhance;
 	}
@@ -2328,12 +3202,25 @@ export interface HostCtx extends HostContextLike {
 		setEditorComponent?: (
 			factory?:
 				| ((
-						tui: TUI,
-						theme: EditorTheme,
-						keybindings: KeybindingsManager,
+						tui: unknown,
+						theme: unknown,
+						keybindings: unknown,
 				  ) => unknown)
 				| undefined,
 		) => void;
+		/**
+		 * OMP 19 composer hooks: keys arrive already decoded to a canonical id.
+		 * Absent on Pi and OMP 18, which expose raw terminal input instead.
+		 */
+		composer?: {
+			addKeyHandler?: (
+				handler: (key: {
+					id: string;
+					raw: string;
+					kind: "press" | "repeat" | "release";
+				}) => boolean,
+			) => () => void;
+		};
 		select?: (
 			title: string,
 			options: string[],
@@ -2511,7 +3398,23 @@ export default function nextPromptExtension(pi: ExtensionAPI): void {
 		const publishWidget = (content: string[] | undefined) => {
 			ctx.ui.setWidget("next-prompt", content, { placement: "belowEditor" });
 		};
-		const renderMode: RenderMode = effective.renderMode ?? "widget";
+		const requestedRenderMode: RenderMode = effective.renderMode ?? "widget";
+		const canReplaceEditor = typeof ctx.ui.setEditorComponent === "function";
+		// OMP 19 removed ctx.ui.setEditorComponent; ghost text has no host hook
+		// there (the composer only decorates the draft, it cannot draw after the
+		// caret). Render where the host supports it, and say so once per session.
+		const renderMode: RenderMode =
+			(requestedRenderMode === "ghost" || requestedRenderMode === "both") &&
+			!canReplaceEditor
+				? "widget"
+				: requestedRenderMode;
+		if (renderMode !== requestedRenderMode && !notifiedFallback.value) {
+			notifiedFallback.value = true;
+			ctx.ui.notify(
+				"next-prompt: this OMP version removed the custom-editor API; ghost mode is unavailable, using the widget below the input",
+				"warning",
+			);
+		}
 
 		const state: SuggestionState = {
 			suggestion: "",
@@ -2621,9 +3524,9 @@ export default function nextPromptExtension(pi: ExtensionAPI): void {
 			};
 			state.fallbackToWidget = fallbackToWidget;
 			const ghostFactory = (
-				tui: TUI,
-				theme: EditorTheme,
-				kb: KeybindingsManager,
+				tui: unknown,
+				theme: unknown,
+				kb: unknown,
 			) => {
 				const ed = new GhostEditor(tui, theme, kb, state, enhance);
 				state.renderGhost = () => {
@@ -2655,8 +3558,30 @@ export default function nextPromptExtension(pi: ExtensionAPI): void {
 			}
 		}
 
-		// Global terminal-input listener: accept/dismiss is editor-independent.
-		ref.unsubInput = ctx.ui.onTerminalInput(makeInputHandler(state, enhance));
+		// Input: OMP 19 exposes the composer key hook and removes raw editor
+		// control; the hook's canonical key id is authoritative for the accept,
+		// carousel, enhance, and suggest bindings while `key.raw` still drives
+		// dismissal and delete-to-empty detection. Pi and OMP 18 keep the
+		// editor-independent raw terminal listener.
+		const composerKeyHandler = ctx.ui.composer?.addKeyHandler;
+		if (composerKeyHandler) {
+			let activeKeyId: string | undefined;
+			const handleData = makeInputHandler(
+				state,
+				enhance,
+				true,
+				() => activeKeyId,
+			);
+			ref.unsubInput = composerKeyHandler((key) => {
+				if (key.kind === "release") return false;
+				activeKeyId = key.id;
+				return handleData(key.raw)?.consume === true;
+			});
+		} else {
+			ref.unsubInput = ctx.ui.onTerminalInput(
+				makeInputHandler(state, enhance),
+			);
+		}
 		ref.active = true;
 	}
 

@@ -3,9 +3,11 @@
 Terminal-rendering and live-interaction behavior cannot be fully verified in
 unit tests (the automated suite covers the editor/rendering contracts via real
 pi-tui `Editor`/`CustomEditor` integration tests, but not a live terminal).
-Before any release, run every check below in a real pi session (0.84.0+) AND a
-real OMP session (17.2.x), ideally on **at least two terminal emulators** per
-host, and record the result.
+Before any release, run every check below in a real pi session (0.84.0+) AND
+real OMP sessions on **18.22.x and 19.3.0** (the supported OMP range), ideally
+on **at least two terminal emulators** per host, and record the result. Checks
+that install a custom editor apply to Pi and OMP 18; OMP 19 has no custom-editor
+API (see its section).
 
 **Status legend:** `[ ]` not run · `[x]` passed · `[!]` failed (blocker: fix
 before release, note the failure)
@@ -79,7 +81,7 @@ Run each sequence in `widget`, `ghost`, and `both`:
 - [ ] Configure `"acceptKey": "tab"` → extension warns and ignores it;
   Tab continues to drive autocomplete and never fills the editor.
 
-### Editor integration
+### Editor integration (Pi / OMP 18)
 
 - [ ] IME input and wide Unicode cursor placement (CJK/emoji) work with the
   ghost installed; the cursor block stays on the correct grapheme.
@@ -144,11 +146,14 @@ checks.
   **final** `agent_end` (editor empty, agent idle).
 - [ ] Tool-loop / automatic-retry continuation shows **no** intermediate
   suggestion (only the terminal completion does).
-- [ ] `renderMode: "ghost"` and `renderMode: "both"` render inline ghost text in
-  the input box after the caret (empty editor), with a usable widget in `both`;
-  accept fills the editor exactly once; delete-to-empty re-arms the last
-  suggestion after `rearmDelayMs` without a second model call; ghost render
-  failure falls back to the default editor + widget.
+- [ ] (OMP 18 / Pi) `renderMode: "ghost"` and `renderMode: "both"` render inline
+  ghost text in the input box after the caret (empty editor), with a usable
+  widget in `both`; accept fills the editor exactly once; delete-to-empty
+  re-arms the last suggestion after `rearmDelayMs` without a second model call;
+  ghost render failure falls back to the default editor + widget.
+- [ ] (OMP 19) With `renderMode: "ghost"` or `"both"`, the session warns once and
+  renders the widget below the input; no editor is replaced. With `"widget"` the
+  warning does not appear.
 - [ ] Widget accept (Enter) fills the editor exactly once and the raw key is
   consumed so the prompt is not sent; left/right or Alt+< / Alt+> wrap this
   turn's batch; any other key dismisses and passes through; delete-to-empty

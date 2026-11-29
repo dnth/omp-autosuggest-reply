@@ -35,8 +35,10 @@ those needs; a `NONE` result renders nothing. Three render modes:
   editor is unfocused, e.g. after switching tabs/apps)
 - **`both`** — inline ghost AND the below-editor widget simultaneously
 
-> **OMP editor-coexistence note:** `ghost`/`both` work on OMP too. OMP has no
-> public editor-owner getter, so next-prompt cannot detect another custom-editor
+> **OMP editor-coexistence note:** `ghost`/`both` work on OMP 18 and Pi. OMP 19
+> removed the custom-editor API, so there they fall back to `widget` (governed by
+> the per-session default, with a one-time warning). On OMP 18 there is no public
+> editor-owner getter, so next-prompt cannot detect another custom-editor
 > extension that installed first in the same session — the last installer wins
 > there (Pi captures and can restore the prior owner). If ghost rendering ever
 > fails, the default editor is restored and the mode falls back to widget.
@@ -52,7 +54,7 @@ in-flight model call aborted the instant you submit, start a turn, or the
 agent starts.
 
 > **Opt-in — off by default, per session.** The extension makes no background
-> model calls and installs no terminal-input listener or custom editor until it
+> model calls and installs no key handler or custom editor until it
 > is turned on; the settle subscription remains registered but gated to a no-op.
 > Toggle it live for the current session at any turn with `/autosuggest-reply on`
 > (and `off`) — the same way `/advisor` works, with no file editing and no reload.
@@ -285,7 +287,7 @@ comes from the host's `CONFIG_DIR_NAME`:
 
 | Field | Default | Notes |
 | --- | --- | --- |
-| `enabled` | `false` | **Per-session default (opt-in).** Whether a session *starts* with the extension on. A `false` default installs no terminal-input listener or custom editor and makes no background model call until you run `/autosuggest-reply on`; the registered settle handler remains gated to a no-op. The live command overrides this per session. Project config overrides global. Headless/background sessions (including subagents) never compute regardless. |
+| `enabled` | `false` | **Per-session default (opt-in).** Whether a session *starts* with the extension on. A `false` default installs no key handler or custom editor and makes no background model call until you run `/autosuggest-reply on`; the registered settle handler remains gated to a no-op. The live command overrides this per session. Project config overrides global. Headless/background sessions (including subagents) never compute regardless. |
 | `model` | current model (`ctx.model`) | `{ provider, model }`. If the configured model isn't found, pi notifies once (`warning`) and falls back to the current model. |
 | `thinking` | unset | Reasoning level for the suggestion model: `"minimal"`/`"low"`/`"medium"`/`"high"`/`"xhigh"`/`"max"`. Set `"low"` for faster suggestions. Passed as `reasoning` to the model call. |
 | `acceptKey` | `"enter"` | Any pi-tui `KeyId` (e.g. `"enter"`, `"alt+/"`, `"ctrl+space"`). Intercepted **before** the base editor. Accept only fires when a suggestion is showing and the editor is empty, so the first Enter fills the box and a second Enter submits. |
@@ -370,10 +372,13 @@ Mitigations:
 1. On `session_start` (interactive mode only — Pi TUI `ctx.mode === "tui"`, OMP
 `ctx.hasUI === true`; headless/RPC/JSON sessions never compute), the configured
 `enabled` value seeds the session state. When it is on—or after
-`/autosuggest-reply on`—a global `ctx.ui.onTerminalInput` listener is registered
-to detect the accept key **editor-independently**. `ghost`/`both` install a
-render-only `GhostEditor` via `setEditorComponent` — never re-installed on
-settle. `/autosuggest-reply off` removes that listener and editor immediately.
+`/autosuggest-reply on`—the accept/carousel/enhance/suggest keys are wired
+editor-independently: OMP 19 registers `ctx.ui.composer.addKeyHandler` and
+matches its canonical key id; Pi and OMP 18 register a global
+`ctx.ui.onTerminalInput` listener and match the raw bytes. `ghost`/`both` install
+a render-only `GhostEditor` via `setEditorComponent` — never re-installed on
+settle. OMP 19 has no `setEditorComponent`, so those modes start as `widget`
+there. `/autosuggest-reply off` removes the listener/editor immediately.
 If another extension owns
 the editor on Pi, the ghost is **still attempted** (with a warning); only if the
 ghost install or its render pass actually fails does the extension restore the
@@ -432,10 +437,13 @@ bun test
 bun run verify:package
 ```
 
-The extension imports `@earendil-works/pi-coding-agent`, `@earendil-works/pi-tui`, and
+The extension imports `@earendil-works/pi-coding-agent` and
 `@earendil-works/pi-ai`. These are provided by your pi installation — list them in
-`peerDependencies` with `"*"` (do not bundle). If your editor's TypeScript LSP can't
-resolve them, link them from your pi install's `node_modules` (git-ignored here;
+`peerDependencies` with `"*"` (do not bundle). It does **not** import
+`@earendil-works/pi-tui`: OMP 19 rejects every pi-tui specifier at extension
+load, so the cursor marker, width helpers, and key matcher ship inside
+`next-prompt.ts`. If your editor's TypeScript LSP can't resolve the two host
+packages, link them from your pi install's `node_modules` (git-ignored here;
 nothing is downloaded). The pinned `@oh-my-pi/*` packages are **dev-only** test
 dependencies for `tsconfig.omp.json` — they never appear in `peerDependencies` or
 runtime imports; on OMP the legacy `@earendil-works/pi-*` imports are remapped to
@@ -452,20 +460,26 @@ and typecheck against both the oldest supported and the latest published
 `@earendil-works/pi-*` packages (`.github/workflows/test.yml` — `compat` job) on
 every PR.
 
-**OMP:** supported first against **17.2.12** (the researched API version). OMP
-runs the extension through its legacy `pi.extensions` manifest and
-`@earendil-works/pi-*` import remapping — the same published package works on both
-hosts. OMP-specific behavior:
+**OMP:** supported on **18.22.x and 19.3.0** (the versions this package is
+tested against; OMP 19.0–19.2 are not supported). OMP runs the extension through
+its legacy `pi.extensions` manifest and `@earendil-works/pi-*` import remapping —
+the same published package works on both hosts. OMP-specific behavior:
 
 - Lifecycle: suggestions compute on a **terminal `agent_end`** only;
   `willContinue: true` events (tool-loop continuations, automatic retries) never
   compute. Pi keeps its `agent_settled` contract.
 - Transport: OMP completes via `completeSimple` + the model registry's auth
   resolver; Pi keeps `modelRegistry.complete`.
-- Rendering: OMP supports `widget`, `ghost`, and `both`; because OMP has no
-  editor-owner getter, a ghost failure restores the default editor (Pi restores
-  the captured prior owner) and another custom-editor extension installed first
-  in the same session is not detected.
+- Input: OMP 19 removed the custom-editor API and rejects pi-tui imports, so the
+  accept/carousel/enhance/suggest bindings run through `ctx.ui.composer`
+  key ids; Pi and OMP 18 use the raw `onTerminalInput` listener and the key
+  matcher built into `next-prompt.ts`.
+- Rendering: OMP 18 supports `widget`, `ghost`, and `both`. OMP 19 has no
+  custom-editor hook, so `ghost` and `both` fall back to the widget below the
+  input (one warning per session); `widget` is unchanged. On OMP 18, because
+  there is no editor-owner getter, a ghost failure restores the default editor
+  (Pi restores the captured prior owner) and another custom-editor extension
+  installed first in the same session is not detected.
 - Trust: OMP has no project-trust API; project config follows the loader default
   and global privacy floors remain enforced.
 
