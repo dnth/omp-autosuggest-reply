@@ -1,0 +1,4 @@
+{
+  "extends": "./tsconfig.json",
+  "include": ["next-prompt.ts", "src/core.ts", "bun-test-shim.d.ts", "omp19-contract.d.ts"]
+}

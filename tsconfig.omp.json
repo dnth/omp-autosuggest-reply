@@ -9,6 +9,6 @@
       "@earendil-works/pi-tui": ["./node_modules/@oh-my-pi/pi-tui/dist/types/index.d.ts"]
     }
   },
-  "include": ["*.ts", "omp-contract.d.ts"],
-  "exclude": []
+  "include": ["omp18/next-prompt.ts", "src/core.ts", "bun-test-shim.d.ts", "omp-contract.d.ts"],
+  "exclude": ["next-prompt.ts", "omp19-contract.d.ts", "pi/**/*.ts", "scripts/**/*.ts"]
 }

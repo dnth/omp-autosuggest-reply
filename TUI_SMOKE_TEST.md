@@ -136,9 +136,11 @@ Run each sequence in `widget`, `ghost`, and `both`:
 
 ## OMP smoke cases
 
-Setup: install the fork with `omp plugin install github:dnth/omp-autosuggest-reply`,
-then run `omp plugin doctor` (expect zero plugin errors) before the interactive
-checks.
+Setup: install the fork with `omp plugin install github:dnth/omp-autosuggest-reply`
+(OMP 19 entry), or point OMP at the host entry explicitly for OMP 18
+(`--extension <repo>/omp18/next-prompt.ts`). Pi runs go through
+`pi/next-prompt.ts` (copy or reference that file). Then run
+`omp plugin doctor` (expect zero plugin errors) before the interactive checks.
 
 - [ ] `omp plugin doctor` passes with the package installed; then enable this
   session with `/autosuggest-reply on` for the interactive cases below.

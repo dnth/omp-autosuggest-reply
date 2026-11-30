@@ -5,8 +5,6 @@
   "keywords": ["pi-package", "omp"],
   "license": "MIT",
   "type": "module",
-  "main": "next-prompt.ts",
-  "files": ["next-prompt.ts", "README.md", "LICENSE"],
   "repository": {
     "type": "git",
     "url": "git+https://github.com/dnth/omp-autosuggest-reply.git"
@@ -18,10 +16,22 @@
   "engines": {
     "node": ">=18"
   },
+  "main": "next-prompt.ts",
+  "files": [
+    "next-prompt.ts",
+    "src/core.ts",
+    "omp18/next-prompt.ts",
+    "pi/next-prompt.ts",
+    "README.md",
+    "LICENSE"
+  ],
   "scripts": {
     "test": "bun test",
     "typecheck": "tsc --noEmit",
     "typecheck:omp": "tsc --noEmit -p tsconfig.omp.json",
+    "typecheck:omp19": "tsc --noEmit -p tsconfig.omp19.json",
+    "build:pi": "bun scripts/build-pi-entry.ts",
+    "verify:pi-bundle": "bun scripts/build-pi-entry.ts --check",
     "verify:package": "npm pack --dry-run --json"
   },
   "publishConfig": {

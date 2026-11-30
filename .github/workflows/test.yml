@@ -28,8 +28,14 @@ jobs:
       - name: Typecheck
         run: bun run typecheck
 
+      - name: Typecheck OMP 19 entry
+        run: bun run typecheck:omp19
+
       - name: Run unit tests
         run: bun test
+
+      - name: Verify Pi bundle is current
+        run: bun run verify:pi-bundle
 
       - name: Verify package contents
         run: bun run verify:package

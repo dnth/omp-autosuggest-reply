@@ -4,17 +4,28 @@ This file is the project's committed home for project-intrinsic agent knowledge:
 
 ## Host compatibility (OMP 19 + Pi)
 
-- `next-prompt.ts` must stay a **single distributable file**: the README install path copies just that file. Do not add sibling runtime modules.
-- OMP 19 (`19.2.0+`) rejects `@earendil-works/pi-tui` and `@mariozechner/pi-tui` at extension load, exposes only the reactive API from `@oh-my-pi/pi-tui` (no editor component, key matcher, or width helpers), and its legacy `@earendil-works/pi-coding-agent` module no longer exports `CustomEditor` or those helpers. Therefore:
-  - import `@earendil-works/pi-coding-agent` as a namespace and read `CustomEditor` from it (absent on 19), never as a named import;
-  - the key matcher, width helpers, and `CURSOR_MARKER` are vendored in `next-prompt.ts` (`matchesKey`, `visibleWidth`, `truncateToWidth`), kept in parity with pi-tui 0.84 by unit tests H1–H4;
-  - OMP 19 input arrives through `ctx.ui.composer.addKeyHandler` (canonical key ids, `key.raw` still drives dismissal/delete detection); Pi and OMP 18 use raw `ctx.ui.onTerminalInput`;
-  - OMP 19 has no `setEditorComponent`, so `ghost`/`both` fall back to `widget` with one warning.
-- Supported OMP versions are documented in README "Compatibility". `tsconfig.omp.json` typechecks against the pinned `@oh-my-pi/*` 17.2.12 dev deps (OMP 18 surface), not 19's types.
+- Design A: host-specific entries share `src/core.ts`. Each entry imports ONLY
+  host surfaces: `src/entry-pi.ts` (earendil packages, bundled to
+  `pi/next-prompt.ts` by `bun run build:pi`), `omp18/next-prompt.ts`
+  (`@oh-my-pi/pi-tui` 17.2.12), root `next-prompt.ts` = OMP 19 entry
+  (legacy barrel for config/`canonicalKeyId`, `@oh-my-pi/pi-tui/text/width`).
+  Pi copy-install uses the single committed bundle `pi/next-prompt.ts` (run
+  `build:pi` after editing `src/`, CI checks it via `verify:pi-bundle`).
+  Never import or copy another host's key/width/editor semantics.
+- OMP 19 rejects `@earendil-works/pi-tui` at extension load and its pi-tui
+  root exposes only the reactive API. Commands there use composer canonical
+  key ids plus a raw hook scoped to composer-focused Left/Escape and paste
+  invalidation; Pi/OMP 18 use raw `ctx.ui.onTerminalInput` with the host matcher.
+- Supported OMP versions are documented in README "Compatibility".
+  Typechecks: default pi (`src/` + tests), `tsconfig.omp.json` maps earendil
+  imports to 17.2.12, `tsconfig.omp19.json` + `omp19-contract.d.ts` covers the
+  19 entry. Test files must not statically import `@oh-my-pi/pi-tui` (its type
+  graph breaks project-wide overload resolution); the OMP 18 adapter tests
+  load it at runtime through a structural boundary.
 
 ## Verify
 
-`bun run typecheck`, `bun run typecheck:omp`, `bun test`. Real-host load check: `omp -p --no-session --no-extensions --extension "$PWD/next-prompt.ts" "Reply OK"` on each OMP binary (18.22.2 and 19.3.0) and `pi -p ...` (0.84+). Interactive behavior: `TUI_SMOKE_TEST.md`.
+`bun run typecheck && bun run typecheck:omp && bun run typecheck:omp19`, `bun test`, `bun run verify:pi-bundle && bun run verify:package`. Real-host load: root `next-prompt.ts` on OMP 19.3.0, `omp18/next-prompt.ts` on OMP 18.22.2, `pi/next-prompt.ts` on Pi (each with `--extension <file>`). Interactive behavior: `TUI_SMOKE_TEST.md`.
 
 ## Maintaining this file
 

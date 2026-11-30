@@ -30,12 +30,29 @@ import {
 import { CustomEditor } from "@earendil-works/pi-coding-agent";
 import type { Api, AssistantMessage } from "@earendil-works/pi-ai";
 
+const OMP18_TUI_SPECIFIER = "@oh-my-pi/pi-tui";
+/**
+ * OMP 18.22.2's own key and width functions, loaded at runtime from the
+ * installed `@oh-my-pi/pi-tui` 17.2.12. Deliberately NOT statically imported:
+ * that package's type graph changes overload resolution project-wide (its own
+ * index re-exports itself by name), so the tests read its runtime only (the
+ * specifier is a variable, never a literal module) and type the boundary
+ * structurally.
+ */
+const omp18Tui = (await import(OMP18_TUI_SPECIFIER)) as {
+	CURSOR_MARKER: string;
+	matchesKey(data: string, keyId: string): boolean;
+	truncateToWidth(text: string, maxWidth: number, ellipsis?: string): string;
+	visibleWidth(text: string): number;
+};
+
 import {
 	buildMessages,
 	buildTranscript,
 	buildEnhanceRequest,
-	CURSOR_MARKER as NEXT_PROMPT_CURSOR_MARKER,
+	configureHost,
 	configureInteractively,
+	createNextPromptExtension,
 	DEFAULT_ACCEPT_KEY,
 	DEFAULT_AUTO_SUGGEST,
 	DEFAULT_SUGGEST_KEY,
@@ -44,7 +61,7 @@ import {
 	detectHost,
 	formatModelOption,
 	formatSuggestionHint,
-	GhostEditor,
+	ghostEditorClass,
 	humanizeKey,
 	isInteractiveContext,
 	isLeftArrow,
@@ -53,7 +70,6 @@ import {
 	loadEffectiveConfig,
 	isKittyKeyRelease,
 	matchesAcceptKeyRaw,
-	matchesKey as localMatchesKey,
 	overlayGhost,
 	parseModelOption,
 	parseSuggestionBatch,
@@ -71,15 +87,86 @@ import {
 	SUGGESTION_BATCH_SIZE,
 	SYSTEM_PROMPT,
 	THINKING_OPTIONS,
-	truncateToWidth as localTruncateToWidth,
 	type BranchEntry,
+	type GhostEditor,
+	type GhostEditorClass,
+	type HostAdapter,
 	type HostKind,
 	type NextPromptConfig,
 	type OmpCompletionModule,
 	type SuggestionCtx,
 	type SuggestionState,
-	visibleWidth as localVisibleWidth,
-} from "./next-prompt.ts";
+} from "./src/core.ts";
+
+// ---------------------------------------------------------------------------
+// Host adapters under test
+// ---------------------------------------------------------------------------
+// The controller under test is host-neutral; each fake installs the adapter of
+// the host it models. Both legacy adapters use that host's own matcher,
+// width functions, marker, and editor — no copied semantics.
+const piTestAdapter: HostAdapter = {
+	kind: "pi",
+	configDirName: ".pi",
+	getAgentDir: () => process.env.PI_CODING_AGENT_DIR!,
+	cursorMarker: CURSOR_MARKER,
+	matchesKey: (data, keyId) => matchesKey(data, keyId as KeyId),
+	visibleWidth,
+	truncateToWidth: (text, maxWidth) => truncateToWidth(text, maxWidth, ""),
+	CustomEditor,
+};
+
+const omp18TestAdapter: HostAdapter = {
+	kind: "omp18",
+	configDirName: ".omp",
+	getAgentDir: () => process.env.PI_CODING_AGENT_DIR!,
+	cursorMarker: omp18Tui.CURSOR_MARKER,
+	matchesKey: (data, keyId) => omp18Tui.matchesKey(data, keyId),
+	visibleWidth: (text) => omp18Tui.visibleWidth(text),
+	truncateToWidth: (text, maxWidth) =>
+		omp18Tui.truncateToWidth(text, maxWidth, ""),
+	CustomEditor,
+};
+
+/**
+ * OMP 19 adapter for the composer-only fake. Key identity comes from a
+ * normalizer with the host's canonical ordering (modifiers
+ * ctrl+alt+shift+super, esc→escape, return→enter, pageup/pageUp→pageUp,
+ * pageDown→pageDown, uppercase letter→shift+letter). The entry wires the
+ * host's own `canonicalKeyId`; the stub exists only because the 19 host
+ * package is not installed here.
+ */
+function omp19CanonicalKeyId(keyId: string): string {
+	const parts = keyId.toLowerCase().split("+");
+	const key = parts[parts.length - 1]!;
+	const names: Record<string, string> = {
+		esc: "escape",
+		return: "enter",
+		pageup: "pageUp",
+		pagedown: "pageDown",
+	};
+	const modifiers = new Set<string>();
+	for (const part of parts.slice(0, -1)) {
+		if (part === "ctrl" || part === "alt" || part === "shift" || part === "super")
+			modifiers.add(part);
+	}
+	let id = "";
+	for (const modifier of ["ctrl", "alt", "shift", "super"]) {
+		if (modifiers.has(modifier)) id += `${modifier}+`;
+	}
+	return `${id}${names[key] ?? key}`;
+}
+
+const omp19TestAdapter: HostAdapter = {
+	kind: "omp19",
+	configDirName: ".omp",
+	getAgentDir: () => process.env.PI_CODING_AGENT_DIR!,
+	cursorMarker: CURSOR_MARKER,
+	canonicalKeyId: omp19CanonicalKeyId,
+	visibleWidth,
+	truncateToWidth: (text, maxWidth) => truncateToWidth(text, maxWidth, ""),
+};
+
+configureHost(piTestAdapter);
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -1648,7 +1735,7 @@ describe("real pi-tui editor integration", () => {
 	test("E1: ghost overlay renders width-safe, focused and unfocused, at 1/2/10/40/120", () => {
 		for (const width of [1, 2, 10, 40, 120]) {
 			const state = mkGhostState({ suggestion: "suggestion text" });
-			const ed = new GhostEditor(mkTui(), mkTheme(), {} as never, state);
+			const ed = new (ghostEditorClass())(mkTui(), mkTheme(), {} as never, state);
 			ed.focused = true;
 			const focused = ed.render(width);
 			for (const line of focused)
@@ -1661,7 +1748,7 @@ describe("real pi-tui editor integration", () => {
 			}
 			expect(focusedJoin).toContain(CURSOR_MARKER);
 
-			const unfocused = new GhostEditor(mkTui(), mkTheme(), {} as never, state);
+			const unfocused = new (ghostEditorClass())(mkTui(), mkTheme(), {} as never, state);
 			unfocused.focused = false;
 			const unfocusedLines = unfocused.render(width);
 			for (const line of unfocusedLines)
@@ -1676,7 +1763,7 @@ describe("real pi-tui editor integration", () => {
 
 	test("E2: ghost overlay never emits partial ANSI fragments", () => {
 		const state = mkGhostState({ suggestion: "suggestion" });
-		const ed = new GhostEditor(mkTui(), mkTheme(), {} as never, state);
+		const ed = new (ghostEditorClass())(mkTui(), mkTheme(), {} as never, state);
 		ed.focused = true;
 		for (const line of ed.render(40)) {
 			// After stripping all known ANSI sequences and the (zero-width)
@@ -1691,7 +1778,7 @@ describe("real pi-tui editor integration", () => {
 
 	test("E3: ghost preserves base text and mid-line cursor position", () => {
 		const state = mkGhostState({ suggestion: "ghost" });
-		const ed = new GhostEditor(
+		const ed = new (ghostEditorClass())(
 			mkTui(),
 			mkTheme(),
 			getKeybindings() as never,
@@ -1738,7 +1825,7 @@ describe("real pi-tui editor integration", () => {
 			getEditorText: () => ed.getText(),
 			setEditorText: text => ed.setText(text),
 		});
-		ed = new GhostEditor(mkTui(), mkTheme(), getKeybindings() as never, state);
+		ed = new (ghostEditorClass())(mkTui(), mkTheme(), getKeybindings() as never, state);
 		ed.focused = true;
 
 		ed.handleInput("a");
@@ -1760,7 +1847,7 @@ describe("real pi-tui editor integration", () => {
 			state.renderMode = "widget";
 			state.renderGhost = undefined;
 		};
-		const ed = new GhostEditor(mkTui(), mkTheme(), {} as never, state);
+		const ed = new (ghostEditorClass())(mkTui(), mkTheme(), {} as never, state);
 		ed.focused = true;
 		ed.setText("abc");
 		// Make the ghost overlay itself throw (e.g. an unexpected render error).
@@ -2231,7 +2318,7 @@ function makeFake(opts: {
 
 async function setup(opts: Parameters<typeof makeFake>[0]) {
 	const fake = makeFake(opts);
-	const factory = (await import("./next-prompt.ts")).default;
+	const factory = createNextPromptExtension(piTestAdapter);
 	factory(fake.pi);
 	ensureTestEnabled();
 	// Trigger session_start so the controller installs the editor and captures it.
@@ -2307,6 +2394,8 @@ function makeOmpFake(opts: {
 	deliverInput: (data: string) => void;
 	/** Deliver a decoded key through the composer hook(s); true when consumed. */
 	deliverKey: (id: string, raw: string) => boolean;
+	/** Deliver raw terminal input through the onTerminalInput listener(s). */
+	deliverRaw: (data: string) => { consume?: boolean } | undefined;
 	keyHandlers: Array<
 		(key: {
 			id: string;
@@ -2484,22 +2573,21 @@ function makeOmpFake(opts: {
 							},
 						},
 					}
-				: {
-						onTerminalInput: (
-							handler: (
-								data: string,
-							) => { consume?: boolean } | undefined,
-						) => {
-							inputHandler = handler;
-							inputListeners.push(handler);
-							return () => {
-								const idx = inputListeners.indexOf(handler);
-								if (idx >= 0) inputListeners.splice(idx, 1);
-								if (inputHandler === handler) inputHandler = undefined;
-								unsubInputCalls += 1;
-							};
-						},
-					}),
+				: {}),
+			onTerminalInput: (
+				handler: (
+					data: string,
+				) => { consume?: boolean } | undefined,
+			) => {
+				inputHandler = handler;
+				inputListeners.push(handler);
+				return () => {
+					const idx = inputListeners.indexOf(handler);
+					if (idx >= 0) inputListeners.splice(idx, 1);
+					if (inputHandler === handler) inputHandler = undefined;
+					unsubInputCalls += 1;
+				};
+			},
 			getEditorText: () => editorText,
 			setEditorText: (text: string) => {
 				editorText = text;
@@ -2607,6 +2695,13 @@ function makeOmpFake(opts: {
 			}
 			return false;
 		},
+		deliverRaw: (data: string) => {
+			for (const listener of [...inputListeners]) {
+				const result = listener(data);
+				if (result?.consume) return result;
+			}
+			return undefined;
+		},
 		get unsubInputCalls() {
 			return unsubInputCalls;
 		},
@@ -2636,7 +2731,9 @@ function makeOmpFake(opts: {
 
 async function setupOmp(opts: Parameters<typeof makeOmpFake>[0]) {
 	const fake = makeOmpFake(opts);
-	const factory = (await import("./next-prompt.ts")).default;
+	const factory = createNextPromptExtension(
+		opts.composerOnly ? omp19TestAdapter : omp18TestAdapter,
+	);
 	factory(fake.pi);
 	ensureTestEnabled();
 	// Trigger session_start so the controller installs OMP session state.
@@ -5492,7 +5589,7 @@ describe("enhance key handling (onTerminalInput)", () => {
 		expect(fake.calls.ompComplete).toHaveLength(0);
 		expect(fake.editorText).toBe(draft);
 		expect(fake.calls.notifies).toContainEqual([
-			"next-prompt: enhance skipped: the draft holds a collapsed paste; expand it first",
+			"next-prompt: enhance skipped: the draft holds a collapsed paste or attachment; expand or remove it first",
 			"info",
 		]);
 	});
@@ -6073,102 +6170,88 @@ describe("enhance key encoding under enhanced keyboard protocols", () => {
 });
 
 // ---------------------------------------------------------------------------
-// Host-independent helpers (OMP 19 cannot import pi-tui)
+// Host adapters use their host's own key and width functions (design A)
 // ---------------------------------------------------------------------------
 
-describe("host-independent width and key helpers", () => {
-	test("H1: CURSOR_MARKER matches pi-tui's marker byte for byte", () => {
-		expect(NEXT_PROMPT_CURSOR_MARKER).toBe(CURSOR_MARKER);
-	});
+describe("host adapter oracles", () => {
+	const corpus: ReadonlyArray<readonly [string, string]> = [
+		["\r", "enter"],
+		["\n", "enter"],
+		["\x1bOM", "enter"],
+		["\x1b", "escape"],
+		["\t", "tab"],
+		["\x1b[Z", "shift+tab"],
+		["\x1b[A", "up"],
+		["\x1bOA", "up"],
+		["\x1b[1;5A", "ctrl+up"],
+		["\x1bOa", "ctrl+up"],
+		["\x1b[1;5:1A", "ctrl+up"],
+		["\x1b[1;5B", "ctrl+down"],
+		["\x1b[B", "down"],
+		["\x1b[1;5D", "ctrl+left"],
+		["\x1b[D", "left"],
+		["\x1b/", "alt+/"],
+		["\x00", "ctrl+space"],
+		["\x1b ", "alt+space"],
+		["\x7f", "backspace"],
+		["\x03", "ctrl+c"],
+		["\x1b[99;5u", "ctrl+c"],
+		["a", "a"],
+		["A", "shift+a"],
+		["\x1b[3~", "delete"],
+		["\x1b[5~", "pageUp"],
+		["\x1bOP", "f1"],
+		// Mismatches: the modifier or key must not be accepted.
+		["\x1b[A", "ctrl+up"],
+		["\x1b[1;2A", "ctrl+up"],
+		["\x1b[B", "ctrl+down"],
+		["x", "enter"],
+	];
 
-	test("H2: visibleWidth agrees with pi-tui on styled, wide, and combining text", () => {
-		const corpus = [
-			"",
-			"plain",
-			"\x1b[31mred\x1b[0m",
-			"\x1b]8;;https://x\x07link\x1b]8;;\x07",
-			"日本語",
-			"👨‍👩‍👧",
-			"🇺🇸",
-			"⚡",
-			"café",
-			"e\u0301",
-			"\u200d\u200d",
-			"abc\tdef",
-		];
-		for (const text of corpus) {
-			expect(localVisibleWidth(text)).toBe(visibleWidth(text));
-		}
-	});
-
-	test("H3: truncateToWidth cuts at grapheme boundaries like pi-tui", () => {
-		const corpus = [
-			["abcdef", 3],
-			["日本語", 2],
-			["ab👨‍👩‍👧cd", 2],
-			["café", 4],
-			["plain", 0],
-		] as const;
-		for (const [text, width] of corpus) {
-			expect(localTruncateToWidth(text, width, "")).toBe(
-				truncateToWidth(text, width, "").replace(/\x1b\[[0-9;]*m$/, ""),
-			);
-		}
-	});
-
-	test("H4: local matchesKey agrees with pi-tui on terminal encodings in use", () => {
-		// Each pair is [raw input, key id]; both hosts must classify it the same
-		// way, because OMP 19 supplies ids while Pi/OMP 18 supply raw bytes.
-		const corpus: ReadonlyArray<readonly [string, string]> = [
-			["\r", "enter"],
-			["\n", "enter"],
-			["\x1bOM", "enter"],
-			["\x1b", "escape"],
-			["\t", "tab"],
-			["\x1b[Z", "shift+tab"],
-			["\x1b[A", "up"],
-			["\x1bOA", "up"],
-			["\x1b[1;5A", "ctrl+up"],
-			["\x1bOa", "ctrl+up"],
-			["\x1b[1;5:1A", "ctrl+up"],
-			["\x1b[1;5B", "ctrl+down"],
-			["\x1b[B", "down"],
-			["\x1b[1;5D", "ctrl+left"],
-			["\x1b[D", "left"],
-			["\x1b/", "alt+/"],
-			["\x1b[27;4;47~", "alt+?"],
-			["\x00", "ctrl+space"],
-			["\x1b ", "alt+space"],
-			["\x7f", "backspace"],
-			["\x08", "backspace"],
-			["\x7f", "ctrl+backspace"],
-			["\x03", "ctrl+c"],
-			["\x1b[99;5u", "ctrl+c"],
-			["\x02", "ctrl+b"],
-			["a", "a"],
-			["A", "shift+a"],
-			["\x1b[3~", "delete"],
-			["\x1b[5~", "pageUp"],
-			["\x1bOP", "f1"],
-			// Mismatches: the modifier or key must not be accepted.
-			["\x1b[A", "ctrl+up"],
-			["\x1b[1;2A", "ctrl+up"],
-			["\x1b[B", "ctrl+down"],
-			["x", "enter"],
-			["\x1b[27;4;63~", "alt+?"],
-		];
+	test("H1: Pi adapter classifies raw keys exactly like pi's matcher", () => {
 		for (const [data, keyId] of corpus) {
-			expect({ data, keyId, match: localMatchesKey(data, keyId) }).toEqual({
+			expect({ data, keyId, match: piTestAdapter.matchesKey!(data, keyId) }).toEqual({
 				data,
 				keyId,
 				match: matchesKey(data, keyId as KeyId),
 			});
 		}
 	});
+
+	test("H2: OMP 18 adapter classifies raw keys exactly like OMP 18's matcher", () => {
+		for (const [data, keyId] of corpus) {
+			expect({
+				data,
+				keyId,
+				match: omp18TestAdapter.matchesKey!(data, keyId),
+			}).toEqual({
+				data,
+				keyId,
+				match: omp18Tui.matchesKey(data, keyId),
+			});
+		}
+	});
+
+	test("H3: backspace identity follows each host's own matcher (OMP 18 regression guard)", () => {
+		// OMP 18.22.2 rejects byte 0x08 for ctrl+h; the old vendored clone
+		// consumed it and fired enhancement. Pi keeps its own rule.
+		expect(omp18Tui.matchesKey("\x08", "ctrl+h")).toBe(false);
+		expect(omp18TestAdapter.matchesKey!("\x08", "ctrl+h")).toBe(false);
+		expect(matchesKey("\x08", "backspace")).toBe(true);
+	});
+
+	test("H4: ghost markers and widths come from the host packages", () => {
+		expect(piTestAdapter.cursorMarker).toBe(CURSOR_MARKER);
+		expect(omp18TestAdapter.cursorMarker).toBe(omp18Tui.CURSOR_MARKER);
+		for (const text of ["", "plain", "日本語", "👨‍👩‍👧"]) {
+			expect(omp18TestAdapter.visibleWidth(text)).toBe(omp18Tui.visibleWidth(text));
+			expect(piTestAdapter.visibleWidth(text)).toBe(visibleWidth(text));
+		}
+	});
 });
 
 describe("OMP 19 composer input surface", () => {
-	test("C1: composer key id accepts the suggestion without onTerminalInput", async () => {
+	test("C1: composer key id accepts the suggestion; raw listener stays for paste only", async () => {
 		const { fake } = await setupOmp({
 			branch: [userEntry("q"), assistantEntry("pick A or B?")],
 			composerOnly: true,
@@ -6179,7 +6262,6 @@ describe("OMP 19 composer input surface", () => {
 				},
 			],
 		});
-		expect(fake.inputHandler).toBeUndefined();
 		expect(fake.keyHandlers).toHaveLength(1);
 		await fake.handlers.get("agent_end")!({}, fake.ctx);
 		expect(fake.widgetContent?.[0]).toContain("A");
@@ -6211,6 +6293,29 @@ describe("OMP 19 composer input surface", () => {
 		expect(fake.widgetContent?.[0]).toContain("B");
 	});
 
+	test("C2b: the raw observer claims host-preempted Left while the composer has focus, and yields after another view takes a key", async () => {
+		const { fake } = await setupOmp({
+			branch: [userEntry("q"), assistantEntry("pick A or B?")],
+			composerOnly: true,
+			completeSimpleResults: [
+				{
+					content: [{ type: "text" as const, text: "A\nB" }],
+					stopReason: "stop",
+				},
+			],
+		});
+		await fake.handlers.get("agent_end")!({}, fake.ctx);
+		// Raw Left with the composer focused cycles (the host would otherwise
+		// consume it on an empty draft).
+		expect(fake.deliverRaw("\x1b[D")).toEqual({ consume: true });
+		expect(fake.widgetContent?.[0]).toContain("B");
+		// A host chord the composer never sees (e.g. opening an overlay) ends
+		// command consumption through the raw hook.
+		expect(fake.deliverRaw("\x1bM")).toBe(undefined);
+		expect(fake.deliverRaw("\x1b[D")).toBe(undefined);
+		expect(fake.widgetContent?.[0]).toContain("B");
+	});
+
 	test("C3: ghost render mode on a host without setEditorComponent falls back to the widget", async () => {
 		writeFileSync(
 			join(process.env.PI_CODING_AGENT_DIR!, "next-prompt.json"),
@@ -6233,6 +6338,66 @@ describe("OMP 19 composer input surface", () => {
 		).toBe(true);
 		await fake.handlers.get("agent_end")!({}, fake.ctx);
 		expect(fake.widgetContent?.[0]).toContain("A");
+	});
+
+	test("C4: bracketed paste invalidates without consuming", async () => {
+		const { fake } = await setupOmp({
+			branch: [userEntry("q"), assistantEntry("pick A or B?")],
+			composerOnly: true,
+			completeSimpleResults: [
+				{
+					content: [{ type: "text" as const, text: "A" }],
+					stopReason: "stop",
+				},
+			],
+		});
+		await fake.handlers.get("agent_end")!({}, fake.ctx);
+		expect(fake.widgetContent?.[0]).toContain("A");
+		expect(fake.deliverRaw("\x1b[200~pasted\x1b[201~")).toBe(undefined);
+		expect(fake.widgetContent).toBeUndefined();
+	});
+
+	test("C5: host-normalized config ids accept on the canonical id", async () => {
+		writeFileSync(
+			join(process.env.PI_CODING_AGENT_DIR!, "next-prompt.json"),
+			JSON.stringify({ enabled: true, acceptKey: "pageup" }),
+		);
+		const { fake } = await setupOmp({
+			branch: [userEntry("q"), assistantEntry("pick A or B?")],
+			composerOnly: true,
+			completeSimpleResults: [
+				{
+					content: [{ type: "text" as const, text: "A" }],
+					stopReason: "stop",
+				},
+			],
+		});
+		await fake.handlers.get("agent_end")!({}, fake.ctx);
+		expect(fake.widgetContent?.[0]).toContain("A");
+		expect(fake.deliverKey("pageUp", "\x1b[5~")).toBe(true);
+		expect(fake.editorText).toBe("A");
+	});
+
+	test("C6: Escape on a composer id reverts an enhanced draft", async () => {
+		const { fake } = await setupOmp({
+			composerOnly: true,
+			completeSimpleResults: [
+				{
+					content: [{ type: "text" as const, text: "enhance" }],
+					stopReason: "stop",
+				},
+				{
+					content: [{ type: "text" as const, text: "Fix the parser bug." }],
+					stopReason: "stop",
+				},
+			],
+		});
+		fake.setEditorText("fix teh parser bug");
+		expect(fake.deliverKey("ctrl+up", "\x1b[1;5A")).toBe(true);
+		await sleep(30);
+		expect(fake.editorText).toBe("Fix the parser bug.");
+		expect(fake.deliverKey("escape", "\x1b")).toBe(true);
+		expect(fake.editorText).toBe("fix teh parser bug");
 	});
 });
 
