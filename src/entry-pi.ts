@@ -23,7 +23,6 @@ import { createNextPromptExtension, type HostAdapter } from "./core.ts";
 export * from "./core.ts";
 
 const adapter: HostAdapter = {
-	kind: "pi",
 	configDirName: CONFIG_DIR_NAME,
 	getAgentDir,
 	cursorMarker: CURSOR_MARKER,

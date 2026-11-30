@@ -24,7 +24,6 @@ import { createNextPromptExtension, type HostAdapter } from "../src/core.ts";
 export * from "../src/core.ts";
 
 const adapter: HostAdapter = {
-	kind: "omp18",
 	configDirName: CONFIG_DIR_NAME,
 	getAgentDir,
 	cursorMarker: CURSOR_MARKER,

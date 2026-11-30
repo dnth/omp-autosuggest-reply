@@ -16,19 +16,13 @@ import {
 	getAgentDir,
 } from "@earendil-works/pi-coding-agent";
 import { truncate, visibleWidth } from "@oh-my-pi/pi-tui/text/width";
-import {
-	CURSOR_MARKER,
-	createNextPromptExtension,
-	type HostAdapter,
-} from "./src/core.ts";
+import { createNextPromptExtension, type HostAdapter } from "./src/core.ts";
 
 export * from "./src/core.ts";
 
 const adapter: HostAdapter = {
-	kind: "omp19",
 	configDirName: CONFIG_DIR_NAME,
 	getAgentDir,
-	cursorMarker: CURSOR_MARKER,
 	canonicalKeyId,
 	visibleWidth,
 	truncateToWidth: (text, maxWidth) => truncate(text, maxWidth, ""),

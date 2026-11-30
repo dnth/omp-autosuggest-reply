@@ -11,7 +11,7 @@ import {
   getAgentDir
 } from "@earendil-works/pi-coding-agent";
 import {
-  CURSOR_MARKER as CURSOR_MARKER2,
+  CURSOR_MARKER,
   matchesKey,
   truncateToWidth,
   visibleWidth
@@ -29,7 +29,6 @@ import {
   rmSync
 } from "fs";
 import { dirname, join } from "path";
-var CURSOR_MARKER = "\x1B_pi:c\x07";
 var activeHost;
 function configureHost(adapter) {
   activeHost = adapter;
@@ -41,7 +40,7 @@ function currentHost() {
   return activeHost;
 }
 function canonicalKey(keyId) {
-  return activeHost?.canonicalKeyId?.(keyId) ?? keyId;
+  return activeHost?.canonicalKeyId?.(keyId.trim()) ?? keyId;
 }
 var DEFAULT_ALLOW_CROSS_PROVIDER = false;
 var DEFAULT_MAX_TRANSCRIPT = 12000;
@@ -238,7 +237,7 @@ function parseConfig(text) {
       case "acceptKey":
         if (typeof value !== "string" || value.trim().length === 0)
           console.warn(`next-prompt: invalid acceptKey in config; ignoring`);
-        else if (value.trim().toLowerCase() === "tab")
+        else if (canonicalKey(value).trim().toLowerCase() === "tab")
           console.warn(`next-prompt: acceptKey "tab" conflicts with autocomplete; ignoring`);
         else
           cfg.acceptKey = value;
@@ -258,9 +257,9 @@ function parseConfig(text) {
       case "enhanceKey":
         if (typeof value !== "string" || value.trim().length === 0)
           console.warn(`next-prompt: invalid enhanceKey in config; ignoring`);
-        else if (value.trim().toLowerCase() === "tab")
+        else if (canonicalKey(value).trim().toLowerCase() === "tab")
           console.warn(`next-prompt: enhanceKey "tab" conflicts with autocomplete; ignoring`);
-        else if (value.trim().toLowerCase() === "enter")
+        else if (canonicalKey(value).trim().toLowerCase() === "enter")
           console.warn(`next-prompt: enhanceKey "enter" conflicts with submit/accept; ignoring`);
         else
           cfg.enhanceKey = value;
@@ -274,9 +273,9 @@ function parseConfig(text) {
       case "suggestKey":
         if (typeof value !== "string" || value.trim().length === 0)
           console.warn(`next-prompt: invalid suggestKey in config; ignoring`);
-        else if (value.trim().toLowerCase() === "tab")
+        else if (canonicalKey(value).trim().toLowerCase() === "tab")
           console.warn(`next-prompt: suggestKey "tab" conflicts with autocomplete; ignoring`);
-        else if (value.trim().toLowerCase() === "enter")
+        else if (canonicalKey(value).trim().toLowerCase() === "enter")
           console.warn(`next-prompt: suggestKey "enter" conflicts with submit/accept; ignoring`);
         else
           cfg.suggestKey = value;
@@ -753,6 +752,8 @@ function overlayGhost(lines, ghost, width) {
   if (!ghost || lines.length === 0)
     return lines;
   const { visibleWidth, truncateToWidth, cursorMarker } = currentHost();
+  if (cursorMarker === undefined)
+    return lines;
   let cursorLineIdx = -1;
   for (let i = 0;i < lines.length; i++) {
     if (lines[i].includes(cursorMarker)) {
@@ -765,7 +766,7 @@ function overlayGhost(lines, ghost, width) {
   if (cursorLineIdx === -1) {
     let contentIdx = -1;
     for (let i = 0;i < lines.length; i++) {
-      const stripped = stripAnsi(lines[i]).trim();
+      const stripped = stripAnsi(lines[i], cursorMarker).trim();
       if (!stripped.startsWith("\u2500")) {
         contentIdx = i;
         break;
@@ -774,7 +775,7 @@ function overlayGhost(lines, ghost, width) {
     if (contentIdx === -1)
       return lines;
     const line = result[contentIdx];
-    const plain = stripAnsi(line);
+    const plain = stripAnsi(line, cursorMarker);
     if (plain.trim().length > 0)
       return lines;
     const lineVisible = visibleWidth(line);
@@ -794,7 +795,7 @@ function overlayGhost(lines, ghost, width) {
   const cursorBlockEnd = line.indexOf(CURSOR_BLOCK_END, markerIdx + cursorMarker.length);
   const insertAt = cursorBlockEnd !== -1 ? cursorBlockEnd + CURSOR_BLOCK_END.length : skipCursorRepresentation(line, markerIdx + cursorMarker.length);
   const leftPart = line.slice(0, insertAt);
-  const leftVisible = visibleWidth(stripAnsi(leftPart));
+  const leftVisible = visibleWidth(stripAnsi(leftPart, cursorMarker));
   const remaining = Math.max(0, contentWidth - leftVisible);
   const ghostSlice = visibleWidth(ghost) > remaining ? truncateToWidth(ghost, remaining) : ghost;
   if (!ghostSlice)
@@ -814,8 +815,8 @@ function overlayGhost(lines, ghost, width) {
   result[cursorLineIdx] = leftPart + ghostStyled + tail;
   return result;
 }
-function stripAnsi(s) {
-  return s.replace(/\x1b\[[0-9;:?]*[ -/]*[@-~]/g, "").replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, "").replace(/\x1b[_^P][^\x07\x1b]*(?:\x07|\x1b\\)/g, "").replace(activeHost?.cursorMarker ?? CURSOR_MARKER, "");
+function stripAnsi(s, cursorMarker) {
+  return s.replace(/\x1b\[[0-9;]*[A-Za-z]/g, "").replace(/\x1b[2-]m/g, "").replace(cursorMarker, "");
 }
 function formatSuggestionHint(state) {
   const key = humanizeKey(state.acceptKey);
@@ -1099,8 +1100,8 @@ function makeInputHandler(state, enhance, recordGlobalInput = true, decodedKeyId
     const keyId = decodedKeyId?.();
     const pressed = (configured) => keyId !== undefined ? canonicalKey(configured) === keyId : currentHost().matchesKey?.(data, configured) === true || matchesAcceptKeyRaw(data, configured);
     const isEscape = keyId !== undefined ? keyId === "escape" : data === "\x1B";
-    const isPrevious = keyId !== undefined ? keyId === "left" || keyId === "alt+<" || keyId === "alt+," : isLeftArrow(data);
-    const isNext = keyId !== undefined ? keyId === "right" || keyId === "alt+>" || keyId === "alt+." : isRightArrow(data);
+    const isPrevious = keyId !== undefined ? keyId === "left" || keyId === "alt+<" || keyId === "alt+," || keyId === "alt+shift+," || keyId === "alt+shift+<" : isLeftArrow(data);
+    const isNext = keyId !== undefined ? keyId === "right" || keyId === "alt+>" || keyId === "alt+." || keyId === "alt+shift+." || keyId === "alt+shift+>" : isRightArrow(data);
     const isDeleteKey = keyId !== undefined ? keyId === "backspace" || keyId === "delete" : data === "\x7F" || data === "\b" || data === "\x1B[3~";
     if (keyId === undefined && isKittyKeyRelease(data))
       return;
@@ -1478,7 +1479,7 @@ function nextPromptExtension(pi) {
         if (!composerFocused)
           return;
         const rt = enhance.runtime;
-        const preempted = (data === "\x1B" || data === "\x1B[27u") && enhance.enabled && (rt.showing !== "none" || rt.order !== undefined) ? "escape" : isLeftArrow(data) && state.suggestion && state.isIdleGetter() && state.getEditorText().length === 0 ? "left" : undefined;
+        const preempted = data === "\x1B" && enhance.enabled && (rt.showing !== "none" || rt.order !== undefined) ? "escape" : (data === "\x1B[D" || data === "\x1BOD") && state.suggestion && state.isIdleGetter() && state.getEditorText().length === 0 ? "left" : undefined;
         if (!preempted || !dispatch(preempted, data))
           return;
         composerHadLastKey = true;
@@ -1776,7 +1777,7 @@ function nextPromptExtension(pi) {
     if (config.computeDisabled || config.enhanceEnabled === false)
       return;
     const editorText = step?.editorText ?? text;
-    const attachmentLabel = /\[(?:Paste|Image|Video) #\d+(?:,[^\]\r\n]*)?\]|(?:\uD83D\uDCC4|\uD83D\uDCF7|\uD83C\uDFAC) #\d+/u;
+    const attachmentLabel = /\[(?:Paste|Image|Video) #\d+(?:,[^\]\r\n]*)?\]|(?:[\uD83D\uDCC4\uD83D\uDCF7\uD83C\uDFAC\uF15C\uF03E\uF008]|txt|img|vid) #\d+/u;
     if (host === "omp" && (attachmentLabel.test(text) || attachmentLabel.test(editorText))) {
       ctx.ui.notify("next-prompt: enhance skipped: the draft holds a collapsed paste or attachment; expand or remove it first", "info");
       return;
@@ -2092,10 +2093,9 @@ async function configureInteractively(ctx, current) {
 
 // src/entry-pi.ts
 var adapter = {
-  kind: "pi",
   configDirName: CONFIG_DIR_NAME,
   getAgentDir,
-  cursorMarker: CURSOR_MARKER2,
+  cursorMarker: CURSOR_MARKER,
   matchesKey: (data, keyId) => matchesKey(data, keyId),
   visibleWidth,
   truncateToWidth: (text, maxWidth) => truncateToWidth(text, maxWidth, ""),
@@ -2104,7 +2104,6 @@ var adapter = {
 var extension = createNextPromptExtension(adapter);
 var entry_pi_default = extension;
 export {
-  CURSOR_MARKER,
   DEFAULT_ACCEPT_KEY,
   DEFAULT_ALLOW_CROSS_PROVIDER,
   DEFAULT_AUTO_SUGGEST,

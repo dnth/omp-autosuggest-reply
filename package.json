@@ -39,6 +39,9 @@
     "provenance": true
   },
   "pi": {
+    "extensions": ["./pi/next-prompt.ts"]
+  },
+  "omp": {
     "extensions": ["./next-prompt.ts"]
   },
   "peerDependencies": {

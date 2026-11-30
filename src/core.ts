@@ -99,24 +99,18 @@ export interface HostMetrics {
 	truncateToWidth(text: string, maxWidth: number): string;
 }
 
-export interface HostAdapter extends HostMetrics {
-	/** The entry that loaded this module. */
-	kind: "pi" | "omp18" | "omp19";
+export type HostAdapter = HostMetrics & {
 	/** Project config directory name (`.pi` / `.omp`). */
 	configDirName: string;
 	getAgentDir(): string;
-	/** Cursor marker in the host editor's rendered lines (ghost mode only). */
-	cursorMarker: string;
 	/** Raw terminal matcher. Pi and OMP 18 supply their own; OMP 19 reports key ids instead. */
 	matchesKey?(data: string, keyId: string): boolean;
 	/** Host normalizer for configured key ids (OMP 19 `canonicalKeyId`). */
 	canonicalKeyId?(keyId: string): string;
-	/** Host custom-editor base class for ghost mode; absent on OMP 19. */
-	CustomEditor?: unknown;
-}
-
-/** Pi-tui's cursor marker; the default when a host adapter supplies none. */
-export const CURSOR_MARKER = "\x1b_pi:c\x07";
+} & (
+	| { CustomEditor: abstract new (...args: never[]) => object; cursorMarker: string }
+	| { CustomEditor?: never; cursorMarker?: never }
+);
 
 let activeHost: HostAdapter | undefined;
 
@@ -138,7 +132,7 @@ function currentHost(): HostAdapter {
 
 /** Configured key ids compared the way the host names them. */
 function canonicalKey(keyId: string): string {
-	return activeHost?.canonicalKeyId?.(keyId) ?? keyId;
+	return activeHost?.canonicalKeyId?.(keyId.trim()) ?? keyId;
 }
 
 
@@ -598,7 +592,7 @@ function parseConfig(text: string): {
 			case "acceptKey":
 				if (typeof value !== "string" || value.trim().length === 0)
 					console.warn(`next-prompt: invalid acceptKey in config; ignoring`);
-				else if (value.trim().toLowerCase() === "tab")
+				else if (canonicalKey(value).trim().toLowerCase() === "tab")
 					console.warn(
 						`next-prompt: acceptKey "tab" conflicts with autocomplete; ignoring`,
 					);
@@ -617,11 +611,11 @@ function parseConfig(text: string): {
 			case "enhanceKey":
 				if (typeof value !== "string" || value.trim().length === 0)
 					console.warn(`next-prompt: invalid enhanceKey in config; ignoring`);
-				else if (value.trim().toLowerCase() === "tab")
+				else if (canonicalKey(value).trim().toLowerCase() === "tab")
 					console.warn(
 						`next-prompt: enhanceKey "tab" conflicts with autocomplete; ignoring`,
 					);
-				else if (value.trim().toLowerCase() === "enter")
+				else if (canonicalKey(value).trim().toLowerCase() === "enter")
 					console.warn(
 						`next-prompt: enhanceKey "enter" conflicts with submit/accept; ignoring`,
 					);
@@ -635,11 +629,11 @@ function parseConfig(text: string): {
 			case "suggestKey":
 				if (typeof value !== "string" || value.trim().length === 0)
 					console.warn(`next-prompt: invalid suggestKey in config; ignoring`);
-				else if (value.trim().toLowerCase() === "tab")
+				else if (canonicalKey(value).trim().toLowerCase() === "tab")
 					console.warn(
 						`next-prompt: suggestKey "tab" conflicts with autocomplete; ignoring`,
 					);
-				else if (value.trim().toLowerCase() === "enter")
+				else if (canonicalKey(value).trim().toLowerCase() === "enter")
 					console.warn(
 						`next-prompt: suggestKey "enter" conflicts with submit/accept; ignoring`,
 					);
@@ -1381,6 +1375,7 @@ export function overlayGhost(
 ): string[] {
 	if (!ghost || lines.length === 0) return lines;
 	const { visibleWidth, truncateToWidth, cursorMarker } = currentHost();
+	if (cursorMarker === undefined) return lines;
 
 	// Find the cursor line by locating the host cursor marker. Bail if unfocused (no marker).
 	let cursorLineIdx = -1;
@@ -1401,7 +1396,7 @@ export function overlayGhost(
 		// empty editor; never replace real content.
 		let contentIdx = -1;
 		for (let i = 0; i < lines.length; i++) {
-			const stripped = stripAnsi(lines[i]!).trim();
+			const stripped = stripAnsi(lines[i]!, cursorMarker).trim();
 			if (!stripped.startsWith("─")) {
 				contentIdx = i;
 				break;
@@ -1409,7 +1404,7 @@ export function overlayGhost(
 		}
 		if (contentIdx === -1) return lines;
 		const line = result[contentIdx]!;
-		const plain = stripAnsi(line);
+		const plain = stripAnsi(line, cursorMarker);
 		if (plain.trim().length > 0) return lines; // editor has content; leave it
 		// Blank line: no real left padding to preserve (the whole line is padding).
 		const lineVisible = visibleWidth(line);
@@ -1444,7 +1439,7 @@ export function overlayGhost(
 	// cursor glyph; ANSI and the marker stripped) so the ghost is sized to fit
 	// without overflowing the editor width.
 	const leftPart = line.slice(0, insertAt);
-	const leftVisible = visibleWidth(stripAnsi(leftPart));
+	const leftVisible = visibleWidth(stripAnsi(leftPart, cursorMarker));
 	const remaining = Math.max(0, contentWidth - leftVisible);
 
 	const ghostSlice =
@@ -1472,13 +1467,12 @@ export function overlayGhost(
 	return result;
 }
 
-/** Strip ANSI/OSC/APC escape sequences and the cursor marker for width measurement. */
-function stripAnsi(s: string): string {
+/** Strip ANSI escape sequences and the cursor marker for width measurement. */
+function stripAnsi(s: string, cursorMarker: string): string {
 	return s
-		.replace(/\x1b\[[0-9;:?]*[ -/]*[@-~]/g, "")
-		.replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, "")
-		.replace(/\x1b[_^P][^\x07\x1b]*(?:\x07|\x1b\\)/g, "")
-		.replace(activeHost?.cursorMarker ?? CURSOR_MARKER, "");
+		.replace(/\x1b\[[0-9;]*[A-Za-z]/g, "")
+		.replace(/\x1b[2-]m/g, "")
+		.replace(cursorMarker, "");
 }
 
 // ---------------------------------------------------------------------------
@@ -2016,11 +2010,13 @@ function makeInputHandler(
 		const isEscape = keyId !== undefined ? keyId === "escape" : data === "\x1b";
 		const isPrevious =
 			keyId !== undefined
-				? keyId === "left" || keyId === "alt+<" || keyId === "alt+,"
+				? keyId === "left" || keyId === "alt+<" || keyId === "alt+," ||
+					keyId === "alt+shift+," || keyId === "alt+shift+<"
 				: isLeftArrow(data);
 		const isNext =
 			keyId !== undefined
-				? keyId === "right" || keyId === "alt+>" || keyId === "alt+."
+				? keyId === "right" || keyId === "alt+>" || keyId === "alt+." ||
+					keyId === "alt+shift+." || keyId === "alt+shift+>"
 				: isRightArrow(data);
 		const isDeleteKey =
 			keyId !== undefined
@@ -2876,11 +2872,11 @@ function nextPromptExtension(pi: ExtensionAPI): void {
 				if (!composerFocused) return undefined;
 				const rt = enhance.runtime;
 				const preempted =
-					(data === "\x1b" || data === "\x1b[27u") &&
+					data === "\x1b" &&
 					enhance.enabled &&
 					(rt.showing !== "none" || rt.order !== undefined)
 						? "escape"
-						: isLeftArrow(data) &&
+						: (data === "\x1b[D" || data === "\x1bOD") &&
 								state.suggestion &&
 								state.isIdleGetter() &&
 								state.getEditorText().length === 0
@@ -3327,7 +3323,7 @@ function nextPromptExtension(pi: ExtensionAPI): void {
 		// chips on OMP 19) that expands only on submit. A rewrite that drops or
 		// edits a label silently drops the attachment, so never rewrite one.
 		const attachmentLabel =
-			/\[(?:Paste|Image|Video) #\d+(?:,[^\]\r\n]*)?\]|(?:📄|📷|🎬) #\d+/u;
+			/\[(?:Paste|Image|Video) #\d+(?:,[^\]\r\n]*)?\]|(?:[📄📷🎬]|txt|img|vid) #\d+/u;
 		if (
 			host === "omp" &&
 			(attachmentLabel.test(text) || attachmentLabel.test(editorText))

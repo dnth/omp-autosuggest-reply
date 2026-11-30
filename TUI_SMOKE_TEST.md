@@ -21,6 +21,25 @@ interactive case, turn the current session on with `/autosuggest-reply on` (or
 deliberately set `"enabled": true`). Command usage is owned by the
 [README](./README.md#command-autosuggest-reply-onoffstatusconfigure).
 
+## Candidate setup
+
+From the candidate worktree, select the installed binary for each version and
+launch its matching entry. The examples use isolated profiles and disable
+automatic extension discovery. Run the Pi bundle build first if you edited `src/`.
+
+```bash
+worktree="$PWD"
+PI_CODING_AGENT_DIR="$(mktemp -d)" pi --no-extensions --no-session --extension "$worktree/pi/next-prompt.ts"
+OMP_PROFILE=next-prompt-smoke-18 omp-18.22.2.bak --no-extensions --no-session --extension "$worktree/omp18/next-prompt.ts"
+OMP_PROFILE=next-prompt-smoke-19 omp-19.3.0.bak --no-extensions --no-session --extension "$worktree/next-prompt.ts"
+```
+
+Use the equivalent binary name if installed under another name. Set up model
+access in the smoke profiles before running cases that call a model.
+
+- [ ] On each host, add `-p "Reply OK"` to its launch command and confirm
+  startup reports no extension-load error.
+
 ## Opt-in and live session control (both hosts)
 
 - [ ] With no `enabled` config, start a session and let a turn settle: no
@@ -136,14 +155,8 @@ Run each sequence in `widget`, `ghost`, and `both`:
 
 ## OMP smoke cases
 
-Setup: install the fork with `omp plugin install github:dnth/omp-autosuggest-reply`
-(OMP 19 entry), or point OMP at the host entry explicitly for OMP 18
-(`--extension <repo>/omp18/next-prompt.ts`). Pi runs go through
-`pi/next-prompt.ts` (copy or reference that file). Then run
-`omp plugin doctor` (expect zero plugin errors) before the interactive checks.
-
-- [ ] `omp plugin doctor` passes with the package installed; then enable this
-  session with `/autosuggest-reply on` for the interactive cases below.
+Use the corresponding command in [Candidate setup](#candidate-setup) and
+enable each interactive session with `/autosuggest-reply on`.
 - [ ] Interactive session reaches a below-editor widget suggestion after the
   **final** `agent_end` (editor empty, agent idle).
 - [ ] Tool-loop / automatic-retry continuation shows **no** intermediate

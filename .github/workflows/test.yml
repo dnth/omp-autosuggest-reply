@@ -77,7 +77,7 @@ jobs:
       - name: Run unit tests against pi ${{ matrix.pi-version }}
         run: bun test
 
-  # OMP dual-compatibility: the extension must typecheck against the pinned
+  # OMP 18 compatibility: the extension must typecheck against the pinned
   # OMP 17.2.12 API surface (@oh-my-pi/* dev-only test deps, never in
   # peerDependencies or runtime imports), pass the full unit suite including
   # the OMP-shaped controller fixtures, and be loadable by an isolated OMP
@@ -113,10 +113,13 @@ jobs:
           mkdir -p /tmp/np-pack
           npm pack --pack-destination /tmp/np-pack
 
-      - name: Install into an isolated OMP profile
+      - name: Install the packaged OMP 18 entry into an isolated profile
         run: |
           mkdir -p /tmp/np-extracted
           tar -xzf /tmp/np-pack/omp-autosuggest-reply-*.tgz -C /tmp/np-extracted
+          manifest=/tmp/np-extracted/package/package.json
+          jq '.omp.extensions = ["./omp18/next-prompt.ts"]' "$manifest" > "$manifest.tmp"
+          mv "$manifest.tmp" "$manifest"
           OMP_PROFILE=next-prompt-ci ./node_modules/.bin/omp plugin install /tmp/np-extracted/package
 
       - name: Require zero plugin errors via omp plugin doctor

@@ -105,7 +105,6 @@ import {
 // the host it models. Both legacy adapters use that host's own matcher,
 // width functions, marker, and editor — no copied semantics.
 const piTestAdapter: HostAdapter = {
-	kind: "pi",
 	configDirName: ".pi",
 	getAgentDir: () => process.env.PI_CODING_AGENT_DIR!,
 	cursorMarker: CURSOR_MARKER,
@@ -116,7 +115,6 @@ const piTestAdapter: HostAdapter = {
 };
 
 const omp18TestAdapter: HostAdapter = {
-	kind: "omp18",
 	configDirName: ".omp",
 	getAgentDir: () => process.env.PI_CODING_AGENT_DIR!,
 	cursorMarker: omp18Tui.CURSOR_MARKER,
@@ -157,10 +155,8 @@ function omp19CanonicalKeyId(keyId: string): string {
 }
 
 const omp19TestAdapter: HostAdapter = {
-	kind: "omp19",
 	configDirName: ".omp",
 	getAgentDir: () => process.env.PI_CODING_AGENT_DIR!,
-	cursorMarker: CURSOR_MARKER,
 	canonicalKeyId: omp19CanonicalKeyId,
 	visibleWidth,
 	truncateToWidth: (text, maxWidth) => truncateToWidth(text, maxWidth, ""),
@@ -6174,84 +6170,84 @@ describe("enhance key encoding under enhanced keyboard protocols", () => {
 // ---------------------------------------------------------------------------
 
 describe("host adapter oracles", () => {
-	const corpus: ReadonlyArray<readonly [string, string]> = [
-		["\r", "enter"],
-		["\n", "enter"],
-		["\x1bOM", "enter"],
-		["\x1b", "escape"],
-		["\t", "tab"],
-		["\x1b[Z", "shift+tab"],
-		["\x1b[A", "up"],
-		["\x1bOA", "up"],
-		["\x1b[1;5A", "ctrl+up"],
-		["\x1bOa", "ctrl+up"],
-		["\x1b[1;5:1A", "ctrl+up"],
-		["\x1b[1;5B", "ctrl+down"],
-		["\x1b[B", "down"],
-		["\x1b[1;5D", "ctrl+left"],
-		["\x1b[D", "left"],
-		["\x1b/", "alt+/"],
-		["\x00", "ctrl+space"],
-		["\x1b ", "alt+space"],
-		["\x7f", "backspace"],
-		["\x03", "ctrl+c"],
-		["\x1b[99;5u", "ctrl+c"],
-		["a", "a"],
-		["A", "shift+a"],
-		["\x1b[3~", "delete"],
-		["\x1b[5~", "pageUp"],
-		["\x1bOP", "f1"],
-		// Mismatches: the modifier or key must not be accepted.
-		["\x1b[A", "ctrl+up"],
-		["\x1b[1;2A", "ctrl+up"],
-		["\x1b[B", "ctrl+down"],
-		["x", "enter"],
-	];
+	test.each([
+		["./src/entry-pi.ts", "agent_settled", false],
+		["./pi/next-prompt.ts", "agent_settled", false],
+		["./omp18/next-prompt.ts", "agent_end", true],
+	] as const)("%s uses its host's matcher and display measurements", async (specifier, event, omp) => {
+		const originalOverride = process.env.PI_TUI_RAW_BACKSPACE_IS_CTRL;
+		const originalWindowsTerminal = process.env.WT_SESSION;
+		delete process.env.WT_SESSION;
+		process.env.PI_TUI_RAW_BACKSPACE_IS_CTRL = "1";
+		try {
+			const entry: {
+				default: (pi: ReturnType<typeof makeFake>["pi"]) => void;
+				overlayGhost: (lines: string[], ghost: string, width: number) => string[];
+			} = await import(specifier);
+			const hostTui = omp ? omp18Tui : { CURSOR_MARKER, visibleWidth, matchesKey };
+			const cap = 40;
+			const prefix = "A".repeat(37) + "　B";
+			const result = textReply(prefix + "C");
+			const branch = [userEntry("q"), assistantEntry("Pick an option.")];
+			const fake = omp
+				? makeOmpFake({ branch, completeSimpleResult: result })
+				: makeFake({ branch, completeResult: result });
+			const completions = "ompComplete" in fake.calls ? fake.calls.ompComplete : fake.calls.complete;
+			writeFile(tmpHome, "next-prompt.json", JSON.stringify({
+				enabled: true,
+				enhanceKey: "ctrl+backspace",
+				maxSuggestionChars: cap,
+			}));
+			entry.default(fake.pi);
+			await fake.handlers.get("session_start")!({}, fake.ctx);
 
-	test("H1: Pi adapter classifies raw keys exactly like pi's matcher", () => {
-		for (const [data, keyId] of corpus) {
-			expect({ data, keyId, match: piTestAdapter.matchesKey!(data, keyId) }).toEqual({
-				data,
-				keyId,
-				match: matchesKey(data, keyId as KeyId),
-			});
-		}
-	});
+			expect(hostTui.visibleWidth(prefix + "C")).toBe(cap + 1);
+			await fake.handlers.get(event)!({}, fake.ctx);
+			expect(fake.widgetContent?.[0]).toContain(prefix);
+			fake.deliverInput("\r");
+			expect(fake.editorText).toBe(prefix);
+			expect(hostTui.visibleWidth(fake.editorText)).toBe(cap);
+			expect(completions).toHaveLength(1);
 
-	test("H2: OMP 18 adapter classifies raw keys exactly like OMP 18's matcher", () => {
-		for (const [data, keyId] of corpus) {
-			expect({
-				data,
-				keyId,
-				match: omp18TestAdapter.matchesKey!(data, keyId),
-			}).toEqual({
-				data,
-				keyId,
-				match: omp18Tui.matchesKey(data, keyId),
-			});
-		}
-	});
+			const marker = hostTui.CURSOR_MARKER;
+			const cursorRow = marker + "\x1b[7m \x1b[0m" + " ".repeat(cap);
+			const ghostRow = entry.overlayGhost([cursorRow], prefix + "C", cap + 1)[0]!;
+			expect(ghostRow).toContain(marker);
+			expect(ghostRow).toContain(prefix);
+			expect(hostTui.visibleWidth(ghostRow)).toBe(cap + 1);
 
-	test("H3: backspace identity follows each host's own matcher (OMP 18 regression guard)", () => {
-		// OMP 18.22.2 rejects byte 0x08 for ctrl+h; the old vendored clone
-		// consumed it and fired enhancement. Pi keeps its own rule.
-		expect(omp18Tui.matchesKey("\x08", "ctrl+h")).toBe(false);
-		expect(omp18TestAdapter.matchesKey!("\x08", "ctrl+h")).toBe(false);
-		expect(matchesKey("\x08", "backspace")).toBe(true);
-	});
+			if (omp) {
+				expect(omp18Tui.matchesKey("\x08", "ctrl+backspace")).toBe(true);
+				fake.setEditorText("/enhance draft");
+				fake.deliverInput("\x08");
+				await sleep(0);
+				expect(completions).toHaveLength(2);
+				delete process.env.PI_TUI_RAW_BACKSPACE_IS_CTRL;
+			}
 
-	test("H4: ghost markers and widths come from the host packages", () => {
-		expect(piTestAdapter.cursorMarker).toBe(CURSOR_MARKER);
-		expect(omp18TestAdapter.cursorMarker).toBe(omp18Tui.CURSOR_MARKER);
-		for (const text of ["", "plain", "日本語", "👨‍👩‍👧"]) {
-			expect(omp18TestAdapter.visibleWidth(text)).toBe(omp18Tui.visibleWidth(text));
-			expect(piTestAdapter.visibleWidth(text)).toBe(visibleWidth(text));
+			expect(hostTui.matchesKey("\x08", "ctrl+backspace")).toBe(false);
+			fake.setEditorText("draft");
+			fake.editor.setText("draft");
+			fake.deliverInput("\x08");
+			await sleep(0);
+			expect(fake.editor.getText()).toBe("draf");
+			expect(completions).toHaveLength(omp ? 2 : 1);
+		} finally {
+			if (originalOverride === undefined) delete process.env.PI_TUI_RAW_BACKSPACE_IS_CTRL;
+			else process.env.PI_TUI_RAW_BACKSPACE_IS_CTRL = originalOverride;
+			if (originalWindowsTerminal === undefined) delete process.env.WT_SESSION;
+			else process.env.WT_SESSION = originalWindowsTerminal;
+			configureHost(piTestAdapter);
 		}
 	});
 });
 
 describe("OMP 19 composer input surface", () => {
-	test("C1: composer key id accepts the suggestion; raw listener stays for paste only", async () => {
+	test("C1: composer Enter accepts a suggestion with the return alias", async () => {
+		writeFile(tmpHome, "next-prompt.json", JSON.stringify({
+			enabled: true,
+			acceptKey: "return",
+		}));
 		const { fake } = await setupOmp({
 			branch: [userEntry("q"), assistantEntry("pick A or B?")],
 			composerOnly: true,
@@ -6309,11 +6305,39 @@ describe("OMP 19 composer input surface", () => {
 		// consume it on an empty draft).
 		expect(fake.deliverRaw("\x1b[D")).toEqual({ consume: true });
 		expect(fake.widgetContent?.[0]).toContain("B");
+		expect(fake.deliverRaw("\x1bOD")).toEqual({ consume: true });
+		expect(fake.widgetContent?.[0]).toContain("A");
 		// A host chord the composer never sees (e.g. opening an overlay) ends
 		// command consumption through the raw hook.
 		expect(fake.deliverRaw("\x1bM")).toBe(undefined);
 		expect(fake.deliverRaw("\x1b[D")).toBe(undefined);
-		expect(fake.widgetContent?.[0]).toContain("B");
+		expect(fake.widgetContent?.[0]).toContain("A");
+	});
+
+	test("C2c: Alt punctuation cycles through composer ids and cannot replay as Left", async () => {
+		writeFile(tmpHome, "next-prompt.json", JSON.stringify({
+			enabled: true,
+			acceptKey: "left",
+		}));
+		const { fake } = await setupOmp({
+			branch: [assistantEntry("Pick an option.")],
+			composerOnly: true,
+			completeSimpleResult: textReply("Alpha\nBeta"),
+		});
+		await fake.handlers.get("agent_end")!({}, fake.ctx);
+		for (const [id, raw, selected] of [
+			["alt+,", "\x1b,", "Beta"],
+			["alt+.", "\x1b.", "Alpha"],
+			["alt+<", "\x1b<", "Beta"],
+			["alt+>", "\x1b>", "Alpha"],
+			["alt+shift+,", "\x1b[44:60;4u", "Beta"],
+			["alt+shift+.", "\x1b[46:62;4u", "Alpha"],
+		] as const) {
+			expect(fake.deliverRaw(raw)).toBeUndefined();
+			expect(fake.deliverKey(id, raw)).toBe(true);
+			expect(fake.editorText).toBe("");
+			expect(fake.widgetContent?.[0]).toContain(selected);
+		}
 	});
 
 	test("C3: ghost render mode on a host without setEditorComponent falls back to the widget", async () => {
@@ -6378,7 +6402,7 @@ describe("OMP 19 composer input surface", () => {
 		expect(fake.editorText).toBe("A");
 	});
 
-	test("C6: Escape on a composer id reverts an enhanced draft", async () => {
+	test.each(["composer", "raw"] as const)("C6: %s Escape reverts an enhanced draft", async (path) => {
 		const { fake } = await setupOmp({
 			composerOnly: true,
 			completeSimpleResults: [
@@ -6396,8 +6420,51 @@ describe("OMP 19 composer input surface", () => {
 		expect(fake.deliverKey("ctrl+up", "\x1b[1;5A")).toBe(true);
 		await sleep(30);
 		expect(fake.editorText).toBe("Fix the parser bug.");
-		expect(fake.deliverKey("escape", "\x1b")).toBe(true);
+		if (path === "raw") {
+			expect(fake.deliverRaw("\x1b[27u")).toBeUndefined();
+			expect(fake.editorText).toBe("Fix the parser bug.");
+			expect(fake.deliverKey("left", "\x1b[D")).toBe(false);
+			expect(fake.deliverRaw("\x1b")).toEqual({ consume: true });
+		} else {
+			expect(fake.deliverKey("escape", "\x1b")).toBe(true);
+		}
 		expect(fake.editorText).toBe("fix teh parser bug");
+	});
+
+	test("C7: return and tab aliases cannot take submit or autocomplete", async () => {
+		writeFile(tmpHome, "next-prompt.json", JSON.stringify({
+			enabled: true,
+			acceptKey: " TAB ",
+			enhanceKey: " Return ",
+			suggestKey: "return",
+			autoSuggest: false,
+		}));
+		const { fake } = await setupOmp({ composerOnly: true });
+		expect(fake.deliverKey("enter", "\r")).toBe(false);
+		fake.setEditorText("draft");
+		expect(fake.deliverKey("enter", "\r")).toBe(false);
+		await sleep(0);
+		expect(fake.calls.ompComplete).toHaveLength(0);
+		expect(fake.editorText).toBe("draft");
+		expect(loadConfig(tmpHome)).toEqual({ enabled: true, autoSuggest: false });
+	});
+
+	test("C8: Ctrl+Up preserves OMP 19 chips for every attachment type and preset", async () => {
+		const { fake } = await setupOmp({ composerOnly: true });
+		for (const label of [
+			"📄", "📷", "🎬", "txt", "img", "vid", "", "", "",
+			"[Paste #2, +30 lines]", "[Image #2]", "[Video #2]",
+		]) {
+			const chip = label.startsWith("[") ? label : `${label} #2`;
+			for (const command of ["", "/enhance "]) {
+				const draft = `${command}Review this: ${chip}`;
+				fake.setEditorText(draft);
+				expect(fake.deliverKey("ctrl+up", "\x1b[1;5A")).toBe(true);
+				await sleep(0);
+				expect(fake.calls.ompComplete).toHaveLength(0);
+				expect(fake.editorText).toBe(draft);
+			}
+		}
 	});
 });
 
