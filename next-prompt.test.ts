@@ -61,6 +61,7 @@ import {
 	formatModelOption,
 	formatSuggestionHint,
 	ghostEditorClass,
+	handleEnhanceKey,
 	humanizeKey,
 	isInteractiveContext,
 	isLeftArrow,
@@ -88,6 +89,7 @@ import {
 	SYSTEM_PROMPT,
 	THINKING_OPTIONS,
 	type BranchEntry,
+	type EnhanceController,
 	type GhostEditor,
 	type GhostEditorClass,
 	type HostAdapter,
@@ -1705,6 +1707,38 @@ describe("real pi-tui editor integration", () => {
 			...over,
 		};
 	}
+
+	test.each(["auto", "explicit"] as const)("cached %s rewrite stays out of the draft when a model write is refused", (mode) => {
+		const original = "Original draft.";
+		const cached = "Review 📄 #1.";
+		let draft = original;
+		const state = mkGhostState({
+			getEditorText: () => draft,
+			setEditorText: (text, modelGenerated) => {
+				if (modelGenerated && text === cached) return false;
+				draft = text;
+			},
+		});
+		const enhance: EnhanceController = {
+			enabled: true,
+			key: "ctrl+up",
+			runtime: {
+				pending: false,
+				showing: "original",
+				original,
+				enhanced: cached,
+				...(mode === "auto" ? { order: ["enhance"], results: { enhance: cached } } : {}),
+			},
+			trigger: () => { throw new Error("Unexpected model request"); },
+			showHint: () => {},
+			abort: () => {},
+		};
+		handleEnhanceKey(state, enhance);
+		expect(draft).toBe(original);
+		expect(enhance.runtime.showing).toBe("original");
+		if (mode === "auto") expect(enhance.runtime.results?.enhance).toBeNull();
+		else expect(enhance.runtime.enhanced).toBeUndefined();
+	});
 
 	test("E1: ghost overlay renders width-safe, focused and unfocused, at 1/2/10/40/120", () => {
 		for (const width of [1, 2, 10, 40, 120]) {
@@ -6571,23 +6605,60 @@ describe("OMP 19 composer input surface", () => {
 		expect(fake.editorText).toBe(draft);
 	});
 
-	test("C8c: a numbered reference introduced by a rewrite allows cycling", async () => {
+	test("C8c: a numbered reference in a fresh rewrite leaves the draft intact", async () => {
+		const draft = "/enhance fix that regression";
+		const { fake } = await setupOmp({
+			composerOnly: true,
+			completeSimpleResult: textReply("Fix the regression using 📄 #1."),
+		});
+		fake.setEditorText(draft);
+		expect(fake.deliverKey("ctrl+up", ENHANCE_KEY)).toBe(true);
+		await sleep(0);
+		expect(fake.calls.ompComplete).toHaveLength(1);
+		expect(fake.editorText).toBe(draft);
+		expect(fake.calls.notifies.at(-1)?.[0]).toContain("numbered reference that may be an attachment");
+	});
+
+	test("C8d: a blocked mode is discarded and skipped when replaying cached modes", async () => {
 		const { fake } = await setupOmp({
 			composerOnly: true,
 			completeSimpleResults: [
 				textReply("enhance"),
+				textReply("Fix the regression."),
 				textReply("Fix the regression in PR #123."),
 				textReply("Track down the regression and add a test."),
 			],
 		});
-		fake.setEditorText("fix that regression");
-		expect(fake.deliverKey("ctrl+up", ENHANCE_KEY)).toBe(true);
-		await sleep(0);
-		expect(fake.editorText).toBe("Fix the regression in PR #123.");
-		expect(fake.deliverKey("ctrl+up", ENHANCE_KEY)).toBe(true);
-		await sleep(0);
-		expect(fake.calls.ompComplete).toHaveLength(3);
-		expect(fake.editorText).toBe("Track down the regression and add a test.");
+		const original = "fix that regression";
+		fake.setEditorText(original);
+		for (const [draft, calls] of [
+			["Fix the regression.", 2],
+			["Fix the regression.", 3],
+			["Track down the regression and add a test.", 4],
+			[original, 4],
+			["Fix the regression.", 4],
+			["Track down the regression and add a test.", 4],
+		] as const) {
+			expect(fake.deliverKey("ctrl+up", ENHANCE_KEY)).toBe(true);
+			await sleep(0);
+			expect(fake.editorText).toBe(draft);
+			expect(fake.calls.ompComplete).toHaveLength(calls);
+		}
+		expect(fake.calls.notifies.at(-1)?.[0]).toContain("numbered reference that may be an attachment");
+	});
+
+	test("C8e: accepting a numbered suggestion keeps the composer draft empty", async () => {
+		const { fake } = await setupOmp({
+			branch: [assistantEntry("Pick an option.")],
+			composerOnly: true,
+			completeSimpleResult: textReply("Review 📄 #1."),
+		});
+		await fake.handlers.get("agent_end")!({}, fake.ctx);
+		expect(fake.widgetContent?.[0]).toContain("Review 📄 #1.");
+		expect(fake.deliverKey("enter", "\r")).toBe(true);
+		expect(fake.editorText).toBe("");
+		expect(fake.widgetContent).toBeUndefined();
+		expect(fake.calls.notifies.at(-1)?.[0]).toContain("numbered reference that may be an attachment");
 	});
 
 	test.each([

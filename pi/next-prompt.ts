@@ -1043,7 +1043,10 @@ function stepAutoCycle(state, enhance, text) {
   const mode = order[i];
   const cached = results[mode];
   if (typeof cached === "string") {
-    state.setEditorText(cached);
+    if (state.setEditorText(cached, true) === false) {
+      results[mode] = null;
+      return;
+    }
     rt.enhanced = cached;
     rt.mode = mode;
     rt.cursor = i;
@@ -1069,7 +1072,10 @@ function handleEnhanceKey(state, enhance) {
     return;
   }
   if (rt.showing === "original" && rt.enhanced !== undefined && rt.original !== undefined && text === rt.original) {
-    state.setEditorText(rt.enhanced);
+    if (state.setEditorText(rt.enhanced, true) === false) {
+      rt.enhanced = undefined;
+      return;
+    }
     rt.showing = "enhanced";
     enhance.showHint("enhanced", rt.mode);
     return;
@@ -1137,13 +1143,17 @@ function makeInputHandler(state, enhance, recordGlobalInput = true) {
     const isAcceptKey = pressed(state.acceptKey);
     const editorTextBefore = state.getEditorText();
     if (isAcceptKey && state.suggestion && state.isIdleGetter() && editorTextBefore.length === 0) {
+      if (state.setEditorText(state.suggestion, true) === false) {
+        clearSuggestion(state);
+        state.abortInflight();
+        return { consume: true };
+      }
       state.lastSuggestion = state.suggestion;
       state.suggestion = "";
       state.inputGeneration += 1;
       clearRearmTimer(state);
       clearRearmCheckTimer(state);
       state.abortInflight();
-      state.setEditorText(state.lastSuggestion);
       state.publishWidget(undefined);
       scheduleRearmCheck(state, editorTextBefore);
       return { consume: true };
@@ -1288,6 +1298,12 @@ function setOmpCompletionModuleForTests(loader) {
   ompCompletionModuleOverride = loader;
   ompCompletionModulePromise = undefined;
 }
+function blocksNumberedAttachmentReference(ctx, text) {
+  if (!/ #\d+/.test(text))
+    return false;
+  ctx.ui.notify("next-prompt: enhance skipped: the draft contains a numbered reference that may be an attachment", "info");
+  return true;
+}
 function nextPromptExtension(pi) {
   const host = detectHost(pi);
   const ref = {
@@ -1334,6 +1350,7 @@ function nextPromptExtension(pi) {
   function activate(ctx) {
     if (!effective || ref.active)
       return;
+    const composerKeyHandler = ctx.ui.composer?.addKeyHandler;
     const publishWidget = (content) => {
       ctx.ui.setWidget("next-prompt", content, { placement: "belowEditor" });
     };
@@ -1362,7 +1379,9 @@ function nextPromptExtension(pi) {
       inputGeneration: 0,
       isIdleGetter: () => ctx.isIdle(),
       getEditorText: () => ctx.ui.getEditorText(),
-      setEditorText: (text) => {
+      setEditorText: (text, modelGenerated) => {
+        if (modelGenerated && host === "omp" && composerKeyHandler && blocksNumberedAttachmentReference(ctx, text))
+          return false;
         pendingPaste = undefined;
         ctx.ui.setEditorText(text);
       },
@@ -1461,7 +1480,6 @@ function nextPromptExtension(pi) {
         fallbackToWidget();
       }
     }
-    const composerKeyHandler = ctx.ui.composer?.addKeyHandler;
     if (composerKeyHandler) {
       const handleKey = makeInputHandler(state, enhance, false);
       let composerHadLastKey = true;
@@ -1801,8 +1819,10 @@ function nextPromptExtension(pi) {
     const editorText = step?.editorText ?? text;
     const legacyMarker = /\[(?:Paste|Image|Video) #\d+(?:,[^\]\r\n]*)?\]/;
     const ompComposer = host === "omp" && ctx.ui.composer?.addKeyHandler !== undefined;
-    if (host === "omp" && (ompComposer ? / #\d+/.test(text) : legacyMarker.test(text) || legacyMarker.test(editorText))) {
-      ctx.ui.notify(ompComposer ? "next-prompt: enhance skipped: the draft contains a numbered reference that may be an attachment" : "next-prompt: enhance skipped: the draft holds a collapsed paste or attachment; expand or remove it first", "info");
+    if (ompComposer && blocksNumberedAttachmentReference(ctx, text))
+      return;
+    if (host === "omp" && !ompComposer && (legacyMarker.test(text) || legacyMarker.test(editorText))) {
+      ctx.ui.notify("next-prompt: enhance skipped: the draft holds a collapsed paste or attachment; expand or remove it first", "info");
       return;
     }
     let request = buildEnhanceRequest(text, config.enhanceSystemPrompt, step?.mode);
@@ -1901,24 +1921,27 @@ function nextPromptExtension(pi) {
     const alreadyClear = enhanced.length === 0 || unchanged || enhanced === request.body || echoesBody;
     const rt = enhance.runtime;
     const editorMatches = ctx.ui.getEditorText() === editorText;
+    let rejected = false;
     if (enhanced.length > 0 && !unchanged && editorMatches) {
       if (alreadyClear && request.explicit) {
         state.setEditorText(request.body);
       } else if (!alreadyClear) {
-        rt.enhanced = enhanced;
-        rt.mode = mode;
-        rt.showing = "enhanced";
-        state.setEditorText(enhanced);
+        rejected = state.setEditorText(enhanced, true) === false;
+        if (!rejected) {
+          rt.enhanced = enhanced;
+          rt.mode = mode;
+          rt.showing = "enhanced";
+        }
       }
     }
-    if (auto && editorMatches) {
+    if (auto && editorMatches && (!rejected || step !== undefined)) {
       if (step === undefined) {
         rt.order = enhanceCycleFrom(mode);
         rt.results = {};
         rt.cursor = 0;
         rt.mode = mode;
       }
-      rt.results[mode] = alreadyClear ? null : enhanced;
+      rt.results[mode] = alreadyClear || rejected ? null : enhanced;
       if (step !== undefined && rt.order)
         rt.cursor = rt.order.indexOf(mode);
     }

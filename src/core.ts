@@ -1515,7 +1515,7 @@ export interface SuggestionState {
 	inputGeneration: number;
 	isIdleGetter: () => boolean;
 	getEditorText: () => string;
-	setEditorText: (text: string) => void;
+	setEditorText: (text: string, modelGenerated?: boolean) => false | void;
 	publishWidget: (content: string[] | undefined) => void;
 	renderGhost: (() => void) | undefined;
 	/**
@@ -1889,7 +1889,10 @@ function stepAutoCycle(
 	const mode = order[i]!;
 	const cached = results[mode];
 	if (typeof cached === "string") {
-		state.setEditorText(cached);
+		if (state.setEditorText(cached, true) === false) {
+			results[mode] = null;
+			return;
+		}
 		rt.enhanced = cached;
 		rt.mode = mode;
 		rt.cursor = i;
@@ -1939,7 +1942,10 @@ export function handleEnhanceKey(
 		rt.original !== undefined &&
 		text === rt.original
 	) {
-		state.setEditorText(rt.enhanced);
+		if (state.setEditorText(rt.enhanced, true) === false) {
+			rt.enhanced = undefined;
+			return;
+		}
 		rt.showing = "enhanced";
 		enhance.showHint("enhanced", rt.mode);
 		return;
@@ -2062,6 +2068,11 @@ function makeInputHandler(
 			state.isIdleGetter() &&
 			editorTextBefore.length === 0
 		) {
+			if (state.setEditorText(state.suggestion, true) === false) {
+				clearSuggestion(state);
+				state.abortInflight();
+				return { consume: true };
+			}
 			// Accept: fill the editor, keep the suggestion cached for delete-to-empty
 			// re-arm, clear the widget, bump the input generation (invalidates any
 			// in-flight compute), and remember there is nothing to delete yet.
@@ -2071,7 +2082,6 @@ function makeInputHandler(
 			clearRearmTimer(state);
 			clearRearmCheckTimer(state);
 			state.abortInflight();
-			state.setEditorText(state.lastSuggestion);
 			state.publishWidget(undefined);
 			scheduleRearmCheck(state, editorTextBefore);
 			return { consume: true };
@@ -2581,6 +2591,15 @@ interface NextPromptRef {
 	installedEditorComponent: unknown;
 }
 
+function blocksNumberedAttachmentReference(ctx: HostCtx, text: string): boolean {
+	if (!/ #\d+/.test(text)) return false;
+	ctx.ui.notify(
+		"next-prompt: enhance skipped: the draft contains a numbered reference that may be an attachment",
+		"info",
+	);
+	return true;
+}
+
 function nextPromptExtension(pi: ExtensionAPI): void {
 	const host = detectHost(pi);
 	const ref: NextPromptRef = {
@@ -2663,6 +2682,7 @@ function nextPromptExtension(pi: ExtensionAPI): void {
 	// already active.
 	function activate(ctx: HostCtx): void {
 		if (!effective || ref.active) return;
+		const composerKeyHandler = ctx.ui.composer?.addKeyHandler;
 
 		const publishWidget = (content: string[] | undefined) => {
 			ctx.ui.setWidget("next-prompt", content, { placement: "belowEditor" });
@@ -2705,7 +2725,9 @@ function nextPromptExtension(pi: ExtensionAPI): void {
 			inputGeneration: 0,
 			isIdleGetter: () => ctx.isIdle(),
 			getEditorText: () => ctx.ui.getEditorText(),
-			setEditorText: (text) => {
+			setEditorText: (text, modelGenerated) => {
+				if (modelGenerated && host === "omp" && composerKeyHandler &&
+					blocksNumberedAttachmentReference(ctx, text)) return false;
 				pendingPaste = undefined;
 				ctx.ui.setEditorText(text);
 			},
@@ -2839,7 +2861,6 @@ function nextPromptExtension(pi: ExtensionAPI): void {
 		// invalidates on bracketed paste, which never reaches the key hook. Pi
 		// and OMP 18 keep the editor-independent raw listener with the host's
 		// own matcher.
-		const composerKeyHandler = ctx.ui.composer?.addKeyHandler;
 		if (composerKeyHandler) {
 			const handleKey = makeInputHandler(state, enhance, false);
 			let composerHadLastKey = true;
@@ -3316,13 +3337,10 @@ function nextPromptExtension(pi: ExtensionAPI): void {
 		const editorText = step?.editorText ?? text;
 		const legacyMarker = /\[(?:Paste|Image|Video) #\d+(?:,[^\]\r\n]*)?\]/;
 		const ompComposer = host === "omp" && ctx.ui.composer?.addKeyHandler !== undefined;
-		if (host === "omp" && (ompComposer
-			? / #\d+/.test(text)
-			: legacyMarker.test(text) || legacyMarker.test(editorText))) {
+		if (ompComposer && blocksNumberedAttachmentReference(ctx, text)) return;
+		if (host === "omp" && !ompComposer && (legacyMarker.test(text) || legacyMarker.test(editorText))) {
 			ctx.ui.notify(
-				ompComposer
-					? "next-prompt: enhance skipped: the draft contains a numbered reference that may be an attachment"
-					: "next-prompt: enhance skipped: the draft holds a collapsed paste or attachment; expand or remove it first",
+				"next-prompt: enhance skipped: the draft holds a collapsed paste or attachment; expand or remove it first",
 				"info",
 			);
 			return;
@@ -3465,17 +3483,20 @@ function nextPromptExtension(pi: ExtensionAPI): void {
 			echoesBody;
 		const rt = enhance.runtime;
 		const editorMatches = ctx.ui.getEditorText() === editorText;
+		let rejected = false;
 		if (enhanced.length > 0 && !unchanged && editorMatches) {
 			if (alreadyClear && request.explicit) {
 				state.setEditorText(request.body);
 			} else if (!alreadyClear) {
-				rt.enhanced = enhanced;
-				rt.mode = mode;
-				rt.showing = "enhanced";
-				state.setEditorText(enhanced);
+				rejected = state.setEditorText(enhanced, true) === false;
+				if (!rejected) {
+					rt.enhanced = enhanced;
+					rt.mode = mode;
+					rt.showing = "enhanced";
+				}
 			}
 		}
-		if (auto && editorMatches) {
+		if (auto && editorMatches && (!rejected || step !== undefined)) {
 			// Remember the pick so the next press cycles instead of re-classifying,
 			// even when this mode found nothing to change.
 			if (step === undefined) {
@@ -3484,7 +3505,7 @@ function nextPromptExtension(pi: ExtensionAPI): void {
 				rt.cursor = 0;
 				rt.mode = mode;
 			}
-			rt.results![mode] = alreadyClear ? null : enhanced;
+			rt.results![mode] = alreadyClear || rejected ? null : enhanced;
 			if (step !== undefined && rt.order) rt.cursor = rt.order.indexOf(mode);
 		}
 		if (alreadyClear && editorMatches && step === undefined) {
