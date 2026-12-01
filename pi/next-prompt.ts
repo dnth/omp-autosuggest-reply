@@ -1076,7 +1076,7 @@ function revertEnhance(state, enhance) {
   resetEnhanceRuntime(rt);
   enhance.showHint(undefined);
 }
-function makeInputHandler(state, enhance, recordGlobalInput = true, decodedKeyId) {
+function makeInputHandler(state, enhance, recordGlobalInput = true) {
   const checkEnhanceEdit = () => {
     if (!enhance)
       return;
@@ -1090,15 +1090,18 @@ function makeInputHandler(state, enhance, recordGlobalInput = true, decodedKeyId
     resetEnhanceRuntime(rt);
     enhance.showHint(undefined);
   };
-  return (data) => {
+  return (data, keyId, observeEscape = false) => {
     const markGlobalInput = () => {
       if (!recordGlobalInput)
         return;
       state.globalInputData = data;
       state.globalInputGeneration = state.inputGeneration;
     };
-    const keyId = decodedKeyId?.();
-    const pressed = (configured) => keyId !== undefined ? canonicalKey(configured) === keyId : currentHost().matchesKey?.(data, configured) === true || matchesAcceptKeyRaw(data, configured);
+    const pressed = (configured) => {
+      if (observeEscape)
+        return false;
+      return keyId !== undefined ? canonicalKey(configured) === keyId : currentHost().matchesKey?.(data, configured) === true || matchesAcceptKeyRaw(data, configured);
+    };
     const isEscape = keyId !== undefined ? keyId === "escape" : data === "\x1B";
     const isPrevious = keyId !== undefined ? keyId === "left" || keyId === "alt+<" || keyId === "alt+," || keyId === "alt+shift+," || keyId === "alt+shift+<" : isLeftArrow(data);
     const isNext = keyId !== undefined ? keyId === "right" || keyId === "alt+>" || keyId === "alt+." || keyId === "alt+shift+." || keyId === "alt+shift+>" : isRightArrow(data);
@@ -1450,22 +1453,13 @@ function nextPromptExtension(pi) {
     }
     const composerKeyHandler = ctx.ui.composer?.addKeyHandler;
     if (composerKeyHandler) {
-      let decodedKeyId;
-      const handleKey = makeInputHandler(state, enhance, false, () => decodedKeyId);
-      const dispatch = (id, raw) => {
-        decodedKeyId = id;
-        try {
-          return handleKey(raw)?.consume === true;
-        } finally {
-          decodedKeyId = undefined;
-        }
-      };
+      const handleKey = makeInputHandler(state, enhance, false);
       let composerHadLastKey = true;
       const unsubComposer = composerKeyHandler((key) => {
         composerHadLastKey = true;
         if (key.kind === "release")
           return false;
-        return dispatch(key.id, key.raw);
+        return handleKey(key.raw, key.id)?.consume === true;
       });
       const unsubRaw = ctx.ui.onTerminalInput((data) => {
         if (data.startsWith("\x1B[200~")) {
@@ -1478,9 +1472,8 @@ function nextPromptExtension(pi) {
         composerHadLastKey = false;
         if (!composerFocused)
           return;
-        const rt = enhance.runtime;
-        const preempted = data === "\x1B" && enhance.enabled && (rt.showing !== "none" || rt.order !== undefined) ? "escape" : (data === "\x1B[D" || data === "\x1BOD") && state.suggestion && state.isIdleGetter() && state.getEditorText().length === 0 ? "left" : undefined;
-        if (!preempted || !dispatch(preempted, data))
+        const preempted = data === "\x1B" ? "escape" : (data === "\x1B[D" || data === "\x1BOD") && state.suggestion && state.isIdleGetter() && state.getEditorText().length === 0 ? "left" : undefined;
+        if (!preempted || !handleKey(data, preempted, preempted === "escape")?.consume)
           return;
         composerHadLastKey = true;
         return { consume: true };
@@ -1777,8 +1770,10 @@ function nextPromptExtension(pi) {
     if (config.computeDisabled || config.enhanceEnabled === false)
       return;
     const editorText = step?.editorText ?? text;
-    const attachmentLabel = /\[(?:Paste|Image|Video) #\d+(?:,[^\]\r\n]*)?\]|(?:[\uD83D\uDCC4\uD83D\uDCF7\uD83C\uDFAC\uF15C\uF03E\uF008]|txt|img|vid) #\d+/u;
-    if (host === "omp" && (attachmentLabel.test(text) || attachmentLabel.test(editorText))) {
+    const legacyMarker = /\[(?:Paste|Image|Video) #\d+(?:,[^\]\r\n]*)?\]/;
+    const ompComposer = host === "omp" && ctx.ui.composer?.addKeyHandler !== undefined;
+    const hasAttachment = (draft) => legacyMarker.test(draft) || ompComposer && / #\d+/.test(draft);
+    if (hasAttachment(text) || hasAttachment(editorText)) {
       ctx.ui.notify("next-prompt: enhance skipped: the draft holds a collapsed paste or attachment; expand or remove it first", "info");
       return;
     }
@@ -1956,7 +1951,7 @@ function nextPromptExtension(pi) {
     const auto = cfg.autoSuggest ?? DEFAULT_AUTO_SUGGEST ? "auto" : `manual (${cfg.suggestKey ?? DEFAULT_SUGGEST_KEY})`;
     const lines = [
       `next-prompt: this session ${on ? "ON" : "OFF"} (default ${cfg.enabled ? "on" : "off"}) \u2014 /autosuggest-reply ${on ? "off" : "on"} to toggle`,
-      `  model ${model} \xB7 render ${cfg.renderMode ?? "widget"} \xB7 thinking ${cfg.thinking ?? "model default"}`,
+      `  model ${model} \xB7 render ${ref.state?.renderMode ?? cfg.renderMode ?? "widget"} \xB7 thinking ${cfg.thinking ?? "model default"}`,
       `  trigger ${auto} \xB7 accept ${cfg.acceptKey ?? DEFAULT_ACCEPT_KEY} \xB7 enhance ${enhanceOn}`
     ];
     if (cfg.computeDisabled)

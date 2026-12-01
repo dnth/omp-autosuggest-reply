@@ -132,8 +132,10 @@ alone keeps it. The next press after a change classifies the edited draft.
   (see Security). No separate prompt appears for a different destination.
 - The key works on a draft even while the agent is running. Submitting, a new
   turn, or agent start aborts in-flight enhancement.
-- On OMP, expand any collapsed paste in the draft before pressing the key.
-  The enhancer skips drafts with collapsed paste markers and shows a notice.
+- Expand or remove attachments before pressing the key. The enhancer skips
+  drafts with bracketed attachment markers and shows a notice. OMP 19 only
+  exposes the draft text, so the enhancer also treats text such as ` #12` as
+  a possible attachment chip.
 - Disable with `"enhanceEnabled": false`.
 
 ### Override the mode

@@ -1975,7 +1975,7 @@ export function revertEnhance(
  * custom-editor input without invoking the extension's global listener.
  *
  * Key identity comes from the host, never from a copy of its matcher:
- * `decodedKeyId` returns the id OMP 19's composer hook decoded for this
+ * `keyId` is the id OMP 19's composer hook decoded for this
  * dispatch, compared against configured ids through the host's
  * `canonicalKeyId`; without it (Pi, OMP 18) the host's own raw matcher runs.
  */
@@ -1983,8 +1983,7 @@ function makeInputHandler(
 	state: SuggestionState,
 	enhance?: EnhanceController,
 	recordGlobalInput = true,
-	decodedKeyId?: () => string | undefined,
-): (data: string) => { consume?: boolean } | undefined {
+) {
 	const checkEnhanceEdit = () => {
 		if (!enhance) return;
 		const rt = enhance.runtime;
@@ -1995,18 +1994,23 @@ function makeInputHandler(
 		resetEnhanceRuntime(rt);
 		enhance.showHint(undefined);
 	};
-	return (data: string) => {
+	return (
+		data: string,
+		keyId?: string,
+		observeEscape = false,
+	): { consume?: boolean } | undefined => {
 		const markGlobalInput = () => {
 			if (!recordGlobalInput) return;
 			state.globalInputData = data;
 			state.globalInputGeneration = state.inputGeneration;
 		};
-		const keyId = decodedKeyId?.();
-		const pressed = (configured: string): boolean =>
-			keyId !== undefined
+		const pressed = (configured: string): boolean => {
+			if (observeEscape) return false;
+			return keyId !== undefined
 				? canonicalKey(configured) === keyId
 				: currentHost().matchesKey?.(data, configured) === true ||
 					matchesAcceptKeyRaw(data, configured);
+		};
 		const isEscape = keyId !== undefined ? keyId === "escape" : data === "\x1b";
 		const isPrevious =
 			keyId !== undefined
@@ -2839,26 +2843,12 @@ function nextPromptExtension(pi: ExtensionAPI): void {
 		// own matcher.
 		const composerKeyHandler = ctx.ui.composer?.addKeyHandler;
 		if (composerKeyHandler) {
-			let decodedKeyId: string | undefined;
-			const handleKey = makeInputHandler(
-				state,
-				enhance,
-				false,
-				() => decodedKeyId,
-			);
-			const dispatch = (id: string, raw: string): boolean => {
-				decodedKeyId = id;
-				try {
-					return handleKey(raw)?.consume === true;
-				} finally {
-					decodedKeyId = undefined;
-				}
-			};
+			const handleKey = makeInputHandler(state, enhance, false);
 			let composerHadLastKey = true;
 			const unsubComposer = composerKeyHandler((key) => {
 				composerHadLastKey = true;
 				if (key.kind === "release") return false;
-				return dispatch(key.id, key.raw);
+				return handleKey(key.raw, key.id)?.consume === true;
 			});
 			const unsubRaw = ctx.ui.onTerminalInput((data) => {
 				if (data.startsWith("\x1b[200~")) {
@@ -2870,11 +2860,8 @@ function nextPromptExtension(pi: ExtensionAPI): void {
 				// Cleared until the composer hook confirms it received this key.
 				composerHadLastKey = false;
 				if (!composerFocused) return undefined;
-				const rt = enhance.runtime;
 				const preempted =
-					data === "\x1b" &&
-					enhance.enabled &&
-					(rt.showing !== "none" || rt.order !== undefined)
+					data === "\x1b"
 						? "escape"
 						: (data === "\x1b[D" || data === "\x1bOD") &&
 								state.suggestion &&
@@ -2882,7 +2869,8 @@ function nextPromptExtension(pi: ExtensionAPI): void {
 								state.getEditorText().length === 0
 							? "left"
 							: undefined;
-				if (!preempted || !dispatch(preempted, data)) return undefined;
+				if (!preempted || !handleKey(data, preempted, preempted === "escape")?.consume)
+					return undefined;
 				composerHadLastKey = true;
 				return { consume: true };
 			});
@@ -3318,16 +3306,11 @@ function nextPromptExtension(pi: ExtensionAPI): void {
 		const config = readConfig();
 		if (config.computeDisabled || config.enhanceEnabled === false) return;
 		const editorText = step?.editorText ?? text;
-		// OMP keeps pasted text, images, and videos out of the draft text: the
-		// draft holds a label (`[Paste #1]` on OMP 18, `📄 #1` / `📷 #1` / `🎬 #1`
-		// chips on OMP 19) that expands only on submit. A rewrite that drops or
-		// edits a label silently drops the attachment, so never rewrite one.
-		const attachmentLabel =
-			/\[(?:Paste|Image|Video) #\d+(?:,[^\]\r\n]*)?\]|(?:[📄📷🎬]|txt|img|vid) #\d+/u;
-		if (
-			host === "omp" &&
-			(attachmentLabel.test(text) || attachmentLabel.test(editorText))
-		) {
+		const legacyMarker = /\[(?:Paste|Image|Video) #\d+(?:,[^\]\r\n]*)?\]/;
+		const ompComposer = host === "omp" && ctx.ui.composer?.addKeyHandler !== undefined;
+		const hasAttachment = (draft: string) =>
+			legacyMarker.test(draft) || (ompComposer && / #\d+/.test(draft));
+		if (hasAttachment(text) || hasAttachment(editorText)) {
 			ctx.ui.notify(
 				"next-prompt: enhance skipped: the draft holds a collapsed paste or attachment; expand or remove it first",
 				"info",
@@ -3587,7 +3570,7 @@ function nextPromptExtension(pi: ExtensionAPI): void {
 				: `manual (${cfg.suggestKey ?? DEFAULT_SUGGEST_KEY})`;
 		const lines = [
 			`next-prompt: this session ${on ? "ON" : "OFF"} (default ${cfg.enabled ? "on" : "off"}) — /autosuggest-reply ${on ? "off" : "on"} to toggle`,
-			`  model ${model} · render ${cfg.renderMode ?? "widget"} · thinking ${cfg.thinking ?? "model default"}`,
+			`  model ${model} · render ${ref.state?.renderMode ?? cfg.renderMode ?? "widget"} · thinking ${cfg.thinking ?? "model default"}`,
 			`  trigger ${auto} · accept ${cfg.acceptKey ?? DEFAULT_ACCEPT_KEY} · enhance ${enhanceOn}`,
 		];
 		if (cfg.computeDisabled)

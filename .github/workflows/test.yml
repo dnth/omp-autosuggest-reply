@@ -77,13 +77,14 @@ jobs:
       - name: Run unit tests against pi ${{ matrix.pi-version }}
         run: bun test
 
-  # OMP 18 compatibility: the extension must typecheck against the pinned
+  # Legacy OMP entry compatibility: typecheck against the pinned
   # OMP 17.2.12 API surface (@oh-my-pi/* dev-only test deps, never in
   # peerDependencies or runtime imports), pass the full unit suite including
   # the OMP-shaped controller fixtures, and be loadable by an isolated OMP
   # profile with a clean `omp plugin doctor`. The `omp` binary comes from the
   # pinned @oh-my-pi/pi-coding-agent dev dependency.
   omp-compat:
+    name: OMP 17.2.12 legacy entry
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -113,7 +114,7 @@ jobs:
           mkdir -p /tmp/np-pack
           npm pack --pack-destination /tmp/np-pack
 
-      - name: Install the packaged OMP 18 entry into an isolated profile
+      - name: Install the packaged legacy entry on OMP 17.2.12
         run: |
           mkdir -p /tmp/np-extracted
           tar -xzf /tmp/np-pack/omp-autosuggest-reply-*.tgz -C /tmp/np-extracted
