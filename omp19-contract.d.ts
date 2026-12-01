@@ -23,4 +23,11 @@ declare module "@oh-my-pi/pi-tui/text/width" {
 	): string;
 }
 
+declare module "@oh-my-pi/pi-tui/driver/input/keys" {
+	export function decodeKey(
+		data: string,
+		context: { kitty: boolean; backspaceIsCtrl: boolean },
+	): { id: string; kind: "press" | "repeat" | "release" } | null;
+}
+
 export {};

@@ -1193,19 +1193,12 @@ function buildEnhanceRequest(text, defaultSystemPrompt, mode = "enhance") {
     body: m ? text.slice(m[0].length) : text
   };
 }
-var ghostEditorClasses = new WeakMap;
 function ghostEditorClass() {
   const base = currentHost().CustomEditor;
   if (typeof base !== "function") {
     throw new Error("next-prompt: this host has no custom editor; ghost mode is unavailable");
   }
-  const ctor = base;
-  let defined = ghostEditorClasses.get(ctor);
-  if (!defined) {
-    defined = defineGhostEditor(ctor);
-    ghostEditorClasses.set(ctor, defined);
-  }
-  return defined;
+  return defineGhostEditor(base);
 }
 function defineGhostEditor(Base) {
   return class GhostEditor extends Base {
@@ -1426,19 +1419,20 @@ function nextPromptExtension(pi) {
         renderSuggestion(state);
       };
       state.fallbackToWidget = fallbackToWidget;
-      const ghostFactory = (tui, theme, kb) => {
-        const ed = new (ghostEditorClass())(tui, theme, kb, state, enhance);
-        state.renderGhost = () => {
-          try {
-            ed.requestGhostRender();
-          } catch {
-            fallbackToWidget();
-          }
-        };
-        return ed;
-      };
-      ref.installedEditorComponent = ghostFactory;
       try {
+        const GhostEditor = ghostEditorClass();
+        const ghostFactory = (tui, theme, kb) => {
+          const ed = new GhostEditor(tui, theme, kb, state, enhance);
+          state.renderGhost = () => {
+            try {
+              ed.requestGhostRender();
+            } catch {
+              fallbackToWidget();
+            }
+          };
+          return ed;
+        };
+        ref.installedEditorComponent = ghostFactory;
         ctx.ui.setEditorComponent?.(ghostFactory);
         if (state.renderMode !== "widget") {
           editorInstalled = true;
@@ -1454,6 +1448,7 @@ function nextPromptExtension(pi) {
     const composerKeyHandler = ctx.ui.composer?.addKeyHandler;
     if (composerKeyHandler) {
       const handleKey = makeInputHandler(state, enhance, false);
+      const decodeKey = currentHost().decodeKey;
       let composerHadLastKey = true;
       const unsubComposer = composerKeyHandler((key) => {
         composerHadLastKey = true;
@@ -1466,13 +1461,14 @@ function nextPromptExtension(pi) {
           invalidateForEdit(state, state.getEditorText(), false);
           return;
         }
-        if (isKittyKeyRelease(data))
+        const key = decodeKey?.(data);
+        if (key?.kind === "release")
           return;
         const composerFocused = composerHadLastKey;
         composerHadLastKey = false;
         if (!composerFocused)
           return;
-        const preempted = data === "\x1B" ? "escape" : (data === "\x1B[D" || data === "\x1BOD") && state.suggestion && state.isIdleGetter() && state.getEditorText().length === 0 ? "left" : undefined;
+        const preempted = key?.id === "escape" ? "escape" : key?.id === "left" && state.suggestion && state.isIdleGetter() && state.getEditorText().length === 0 ? "left" : undefined;
         if (!preempted || !handleKey(data, preempted, preempted === "escape")?.consume)
           return;
         composerHadLastKey = true;
@@ -1772,9 +1768,8 @@ function nextPromptExtension(pi) {
     const editorText = step?.editorText ?? text;
     const legacyMarker = /\[(?:Paste|Image|Video) #\d+(?:,[^\]\r\n]*)?\]/;
     const ompComposer = host === "omp" && ctx.ui.composer?.addKeyHandler !== undefined;
-    const hasAttachment = (draft) => legacyMarker.test(draft) || ompComposer && / #\d+/.test(draft);
-    if (hasAttachment(text) || hasAttachment(editorText)) {
-      ctx.ui.notify("next-prompt: enhance skipped: the draft holds a collapsed paste or attachment; expand or remove it first", "info");
+    if (ompComposer ? / #\d+/.test(text) : legacyMarker.test(text) || legacyMarker.test(editorText)) {
+      ctx.ui.notify(ompComposer ? "next-prompt: enhance skipped: the draft contains a numbered reference that may be an attachment" : "next-prompt: enhance skipped: the draft holds a collapsed paste or attachment; expand or remove it first", "info");
       return;
     }
     let request = buildEnhanceRequest(text, config.enhanceSystemPrompt, step?.mode);

@@ -105,6 +105,7 @@ export type HostAdapter = HostMetrics & {
 	getAgentDir(): string;
 	/** Raw terminal matcher. Pi and OMP 18 supply their own; OMP 19 reports key ids instead. */
 	matchesKey?(data: string, keyId: string): boolean;
+	decodeKey?(data: string): { id: string; kind: "press" | "repeat" | "release" } | null;
 	/** Host normalizer for configured key ids (OMP 19 `canonicalKeyId`). */
 	canonicalKeyId?(keyId: string): string;
 } & (
@@ -2259,8 +2260,6 @@ export type GhostEditorClass = new (
 	enhance?: EnhanceController,
 ) => GhostEditor;
 
-const ghostEditorClasses = new WeakMap<GhostEditorCtor, GhostEditorClass>();
-
 /**
  * The ghost editor for the configured host, built on that host's own custom
  * editor class. Throws on hosts without one (OMP 19), which never install it.
@@ -2272,15 +2271,7 @@ export function ghostEditorClass(): GhostEditorClass {
 			"next-prompt: this host has no custom editor; ghost mode is unavailable",
 		);
 	}
-	// Unchecked cast: each host entry passes its CustomEditor, which satisfies
-	// GhostEditorBase; the adapter types it as unknown to stay host-neutral.
-	const ctor = base as GhostEditorCtor;
-	let defined = ghostEditorClasses.get(ctor);
-	if (!defined) {
-		defined = defineGhostEditor(ctor);
-		ghostEditorClasses.set(ctor, defined);
-	}
-	return defined;
+	return defineGhostEditor(base as GhostEditorCtor);
 }
 
 function defineGhostEditor(Base: GhostEditorCtor): GhostEditorClass {
@@ -2797,23 +2788,20 @@ function nextPromptExtension(pi: ExtensionAPI): void {
 				renderSuggestion(state);
 			};
 			state.fallbackToWidget = fallbackToWidget;
-			const ghostFactory = (
-				tui: unknown,
-				theme: unknown,
-				kb: unknown,
-			) => {
-				const ed = new (ghostEditorClass())(tui, theme, kb, state, enhance);
-				state.renderGhost = () => {
-					try {
-						ed.requestGhostRender();
-					} catch {
-						fallbackToWidget();
-					}
-				};
-				return ed;
-			};
-			ref.installedEditorComponent = ghostFactory;
 			try {
+				const GhostEditor = ghostEditorClass();
+				const ghostFactory = (tui: unknown, theme: unknown, kb: unknown) => {
+					const ed = new GhostEditor(tui, theme, kb, state, enhance);
+					state.renderGhost = () => {
+						try {
+							ed.requestGhostRender();
+						} catch {
+							fallbackToWidget();
+						}
+					};
+					return ed;
+				};
+				ref.installedEditorComponent = ghostFactory;
 				ctx.ui.setEditorComponent?.(ghostFactory);
 				if (state.renderMode !== "widget") {
 					editorInstalled = true;
@@ -2844,6 +2832,7 @@ function nextPromptExtension(pi: ExtensionAPI): void {
 		const composerKeyHandler = ctx.ui.composer?.addKeyHandler;
 		if (composerKeyHandler) {
 			const handleKey = makeInputHandler(state, enhance, false);
+			const decodeKey = currentHost().decodeKey;
 			let composerHadLastKey = true;
 			const unsubComposer = composerKeyHandler((key) => {
 				composerHadLastKey = true;
@@ -2855,15 +2844,16 @@ function nextPromptExtension(pi: ExtensionAPI): void {
 					invalidateForEdit(state, state.getEditorText(), false);
 					return undefined;
 				}
-				if (isKittyKeyRelease(data)) return undefined;
+				const key = decodeKey?.(data);
+				if (key?.kind === "release") return undefined;
 				const composerFocused = composerHadLastKey;
 				// Cleared until the composer hook confirms it received this key.
 				composerHadLastKey = false;
 				if (!composerFocused) return undefined;
 				const preempted =
-					data === "\x1b"
+					key?.id === "escape"
 						? "escape"
-						: (data === "\x1b[D" || data === "\x1bOD") &&
+						: key?.id === "left" &&
 								state.suggestion &&
 								state.isIdleGetter() &&
 								state.getEditorText().length === 0
@@ -3308,11 +3298,11 @@ function nextPromptExtension(pi: ExtensionAPI): void {
 		const editorText = step?.editorText ?? text;
 		const legacyMarker = /\[(?:Paste|Image|Video) #\d+(?:,[^\]\r\n]*)?\]/;
 		const ompComposer = host === "omp" && ctx.ui.composer?.addKeyHandler !== undefined;
-		const hasAttachment = (draft: string) =>
-			legacyMarker.test(draft) || (ompComposer && / #\d+/.test(draft));
-		if (hasAttachment(text) || hasAttachment(editorText)) {
+		if (ompComposer ? / #\d+/.test(text) : legacyMarker.test(text) || legacyMarker.test(editorText)) {
 			ctx.ui.notify(
-				"next-prompt: enhance skipped: the draft holds a collapsed paste or attachment; expand or remove it first",
+				ompComposer
+					? "next-prompt: enhance skipped: the draft contains a numbered reference that may be an attachment"
+					: "next-prompt: enhance skipped: the draft holds a collapsed paste or attachment; expand or remove it first",
 				"info",
 			);
 			return;

@@ -308,7 +308,7 @@ comes from the host's `CONFIG_DIR_NAME`:
 | `acceptKey` | `"enter"` | Any pi-tui `KeyId` (e.g. `"enter"`, `"alt+/"`, `"ctrl+space"`). Intercepted **before** the base editor. Accept only fires when a suggestion is showing and the editor is empty, so the first Enter fills the box and a second Enter submits. |
 | `autoSuggest` | `true` | Settled turns auto-compute suggestions. Set `false` for manual-only mode: no model call on settle, only via `suggestKey` or `/autosuggest-reply suggest`. Zero background quota otherwise. |
 | `suggestKey` | `"ctrl+down"` | Any pi-tui `KeyId` that computes one batch on demand. Fires only while idle with an empty editor. `"enter"`/`"tab"` are rejected (submit/autocomplete conflicts). Prefer a non-shift key (see `enhanceKey` note). |
-| `renderMode` | `"widget"` | `"widget"` (below-editor line), `"ghost"` (inline greyed text in the box), or `"both"` (inline ghost + below-editor widget). On OMP, `ghost`/`both` work too (see the editor-coexistence note above). |
+| `renderMode` | `"widget"` | `"widget"` (below-editor line), `"ghost"` (inline greyed text in the box), or `"both"` (inline ghost + below-editor widget). On OMP 19, `"ghost"` and `"both"` fall back to the widget and show a warning once per session. |
 | `rearmDelayMs` | `2000` | Delay (ms) before re-arming the last suggestion after the user deletes back to empty. No new model call. |
 | `systemPrompt` | built-in extractor | Config-file only (not prompted by `/autosuggest-reply configure`). Custom instructions replace the reply-format portion, but the required-reply gate is always appended and overrides conflicts. See `SYSTEM_PROMPT` in `next-prompt.ts`. |
 | `maxTranscriptChars` | `12000` | Tail-truncation of the conversation transcript sent to the model. |
@@ -446,10 +446,7 @@ to the configured default, then installs at most one listener and editor.
    > active. These include Ctrl+D delete, clipboard paste or clear commands
    > handled by the host, enhanced paste (OSC 5522), and queue restore (Alt+Up
    > or Shift+Up). Press an ordinary key to clear a stale suggestion.
-   > For host-preempted keys, the raw observer supports legacy Left and Escape.
-   > Kitty keypad Left and Kitty Escape press or repeat sequences can bypass
-   > carousel navigation and enhancement revert. Escape right after closing
-   > an overlay may need a second press.
+   > Escape right after closing an overlay may need a second press.
 5. The [enhance key](#enhance-prompt) is intercepted before the base editor.
    A rewrite replaces the editor text via `ctx.ui.setEditorText` only while the
    request is current and the editor still holds the expected text.

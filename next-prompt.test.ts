@@ -132,10 +132,27 @@ const omp19KeyAliases = new Map([
 	["pageup", "pageUp"],
 ]);
 
+const omp19DecodedKeys = new Map<string, NonNullable<ReturnType<NonNullable<HostAdapter["decodeKey"]>>>>([
+	["\x1b", { id: "escape", kind: "press" }],
+	["\x1b[27u", { id: "escape", kind: "press" }],
+	["\x1b[27;1:2u", { id: "escape", kind: "repeat" }],
+	["\x1b[27;1:3u", { id: "escape", kind: "release" }],
+	["\x1b[D", { id: "left", kind: "press" }],
+	["\x1bOD", { id: "left", kind: "press" }],
+	["\x1b[57417u", { id: "left", kind: "press" }],
+	["\x1b[57417;1:2u", { id: "left", kind: "repeat" }],
+	["\x1b[57417;1:3u", { id: "left", kind: "release" }],
+	["\x1b[1;5D", { id: "ctrl+left", kind: "press" }],
+	["\x1b,", { id: "alt+,", kind: "press" }],
+	["\x1b<", { id: "alt+<", kind: "press" }],
+	["\x1b[44:60;4u", { id: "alt+shift+,", kind: "press" }],
+]);
+
 const omp19TestAdapter: HostAdapter = {
 	configDirName: ".omp",
 	getAgentDir: () => process.env.PI_CODING_AGENT_DIR!,
 	canonicalKeyId: (keyId) => omp19KeyAliases.get(keyId) ?? keyId,
+	decodeKey: (data) => omp19DecodedKeys.get(data) ?? null,
 	visibleWidth,
 	truncateToWidth: (text, maxWidth) => truncateToWidth(text, maxWidth, ""),
 };
@@ -6294,6 +6311,12 @@ describe("OMP 19 composer input surface", () => {
 		expect(fake.widgetContent?.[0]).toContain("B");
 		expect(fake.deliverRaw("\x1bOD")).toEqual({ consume: true });
 		expect(fake.widgetContent?.[0]).toContain("A");
+		expect(fake.deliverRaw("\x1b[57417;1:3u")).toBeUndefined();
+		expect(fake.widgetContent?.[0]).toContain("A");
+		expect(fake.deliverRaw("\x1b[57417u")).toEqual({ consume: true });
+		expect(fake.widgetContent?.[0]).toContain("B");
+		expect(fake.deliverRaw("\x1b[57417;1:2u")).toEqual({ consume: true });
+		expect(fake.widgetContent?.[0]).toContain("A");
 		// A host chord the composer never sees (e.g. opening an overlay) ends
 		// command consumption through the raw hook.
 		expect(fake.deliverRaw("\x1bM")).toBe(undefined);
@@ -6325,6 +6348,9 @@ describe("OMP 19 composer input surface", () => {
 			expect(fake.editorText).toBe("");
 			expect(fake.widgetContent?.[0]).toContain(selected);
 		}
+		expect(fake.deliverRaw("\x1b[1;5D")).toBeUndefined();
+		expect(fake.editorText).toBe("");
+		expect(fake.widgetContent?.[0]).toContain("Alpha");
 	});
 
 	test.each(["ghost", "both"] as const)("C3: %s mode reports the active widget fallback", async (renderMode) => {
@@ -6395,7 +6421,12 @@ describe("OMP 19 composer input surface", () => {
 		expect(fake.editorText).toBe("A");
 	});
 
-	test.each(["composer", "raw"] as const)("C6: %s Escape reverts an enhanced draft", async (path) => {
+	test.each([
+		["composer", "\x1b"],
+		["raw legacy", "\x1b"],
+		["raw Kitty press", "\x1b[27u"],
+		["raw Kitty repeat", "\x1b[27;1:2u"],
+	] as const)("C6: %s Escape reverts an enhanced draft", async (path, raw) => {
 		const { fake } = await setupOmp({
 			composerOnly: true,
 			completeSimpleResults: [
@@ -6413,13 +6444,12 @@ describe("OMP 19 composer input surface", () => {
 		expect(fake.deliverKey("ctrl+up", "\x1b[1;5A")).toBe(true);
 		await sleep(30);
 		expect(fake.editorText).toBe("Fix the parser bug.");
-		if (path === "raw") {
-			expect(fake.deliverRaw("\x1b[27u")).toBeUndefined();
-			expect(fake.editorText).toBe("Fix the parser bug.");
-			expect(fake.deliverKey("left", "\x1b[D")).toBe(false);
-			expect(fake.deliverRaw("\x1b")).toEqual({ consume: true });
+		if (path === "composer") {
+			expect(fake.deliverKey("escape", raw)).toBe(true);
 		} else {
-			expect(fake.deliverKey("escape", "\x1b")).toBe(true);
+			expect(fake.deliverRaw("\x1b[27;1:3u")).toBeUndefined();
+			expect(fake.editorText).toBe("Fix the parser bug.");
+			expect(fake.deliverRaw(raw)).toEqual({ consume: true });
 		}
 		expect(fake.editorText).toBe("fix teh parser bug");
 	});
@@ -6461,6 +6491,38 @@ describe("OMP 19 composer input surface", () => {
 		}
 	});
 
+	test("C8b: a numbered reference in the original draft explains the enhancement skip", async () => {
+		const { fake } = await setupOmp({ composerOnly: true });
+		const draft = "/enhance Fix the regression in PR #123.";
+		fake.setEditorText(draft);
+		expect(fake.deliverKey("ctrl+up", ENHANCE_KEY)).toBe(true);
+		await sleep(0);
+		expect(fake.calls.notifies.at(-1)?.[0]).toContain(
+			"enhance skipped: the draft contains a numbered reference that may be an attachment",
+		);
+		expect(fake.calls.ompComplete).toHaveLength(0);
+		expect(fake.editorText).toBe(draft);
+	});
+
+	test("C8c: a numbered reference introduced by a rewrite allows cycling", async () => {
+		const { fake } = await setupOmp({
+			composerOnly: true,
+			completeSimpleResults: [
+				textReply("enhance"),
+				textReply("Fix the regression in PR #123."),
+				textReply("Track down the regression and add a test."),
+			],
+		});
+		fake.setEditorText("fix that regression");
+		expect(fake.deliverKey("ctrl+up", ENHANCE_KEY)).toBe(true);
+		await sleep(0);
+		expect(fake.editorText).toBe("Fix the regression in PR #123.");
+		expect(fake.deliverKey("ctrl+up", ENHANCE_KEY)).toBe(true);
+		await sleep(0);
+		expect(fake.calls.ompComplete).toHaveLength(3);
+		expect(fake.editorText).toBe("Track down the regression and add a test.");
+	});
+
 	test("C9: host-preempted Escape dismisses a suggestion and passes through", async () => {
 		writeFile(tmpHome, "next-prompt.json", JSON.stringify({
 			enabled: true,
@@ -6499,7 +6561,7 @@ describe("OMP 19 composer input surface", () => {
 			await sleep(0);
 			const signal = fake.calls.ompComplete[0]?.signal;
 			expect(signal?.aborted).toBe(false);
-			expect(fake.deliverRaw("\x1b")).toBeUndefined();
+			expect(fake.deliverRaw("\x1b[27u")).toBeUndefined();
 			expect(signal?.aborted).toBe(true);
 		} finally {
 			finish(textReply("Late model reply."));
