@@ -2027,7 +2027,8 @@ function makeInputHandler(
 				: isRightArrow(data);
 		const isDeleteKey =
 			keyId !== undefined
-				? keyId === "backspace" || keyId === "delete"
+				? keyId === "backspace" || keyId === "delete" ||
+					keyId === "shift+backspace" || keyId === "shift+delete"
 				: data === "\x7f" || data === "\x08" || data === "\x1b[3~";
 
 		// Kitty protocol sends press then release. Release is not a real edit.

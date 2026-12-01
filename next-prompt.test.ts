@@ -2364,7 +2364,7 @@ function makeOmpFake(opts: {
 	inputListeners: Array<(data: string) => { consume?: boolean } | undefined>;
 	deliverInput: (data: string) => void;
 	/** Deliver a decoded key through the composer hook(s); true when consumed. */
-	deliverKey: (id: string, raw: string) => boolean;
+	deliverKey: (id: string, raw: string, kind?: "press" | "repeat") => boolean;
 	/** Deliver raw terminal input through the onTerminalInput listener(s). */
 	deliverRaw: (data: string) => { consume?: boolean } | undefined;
 	keyHandlers: Array<
@@ -2661,9 +2661,9 @@ function makeOmpFake(opts: {
 		get keyHandlers() {
 			return keyHandlers;
 		},
-		deliverKey: (id: string, raw: string) => {
+		deliverKey: (id: string, raw: string, kind: "press" | "repeat" = "press") => {
 			for (const handler of [...keyHandlers]) {
-				if (handler({ id, raw, kind: "press" })) return true;
+				if (handler({ id, raw, kind })) return true;
 			}
 			return false;
 		},
@@ -6646,7 +6646,13 @@ describe("OMP 19 composer input surface", () => {
 		expect(fake.widgetContent).toBeUndefined();
 	});
 
-	test.each(["delete", "escape"] as const)("C11: composer delete-to-empty followed by %s", async (lastKey) => {
+	test.each([
+		["backspace", "\x7f", "\x1b[127;1:2u"],
+		["delete", "\x1b[3~", "\x1b[3;1:2~"],
+		["shift+backspace", "\x1b[127;2u", "\x1b[127;2:2u"],
+		["shift+delete", "\x1b[3;2~", "\x1b[3;2:2~"],
+		["escape", "\x7f", undefined],
+	] as const)("C11: composer delete-to-empty followed by %s", async (lastKey, press, repeat) => {
 		vi.useFakeTimers();
 		const { fake } = await setupOmp({
 			branch: [assistantEntry("Pick an option.")],
@@ -6656,10 +6662,12 @@ describe("OMP 19 composer input surface", () => {
 		await fake.handlers.get("agent_end")!({}, fake.ctx);
 		expect(fake.deliverKey("enter", "\r")).toBe(true);
 		expect(fake.editorText).toBe("A");
-		expect(fake.deliverKey("backspace", "\x7f")).toBe(false);
+		expect(fake.deliverKey(lastKey === "escape" ? "backspace" : lastKey, press)).toBe(false);
 		fake.setEditorText("");
+		if (repeat) expect(fake.deliverKey(lastKey, repeat, "repeat")).toBe(false);
 		vi.advanceTimersByTime(50);
-		if (lastKey === "escape") expect(fake.deliverRaw("\x1b")).toBeUndefined();
+		if (repeat) expect(fake.deliverKey(lastKey, repeat, "repeat")).toBe(false);
+		else expect(fake.deliverRaw("\x1b")).toBeUndefined();
 		vi.advanceTimersByTime(2500);
 		if (lastKey === "escape") expect(fake.widgetContent).toBeUndefined();
 		else expect(fake.widgetContent?.[0]).toContain("A");

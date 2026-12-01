@@ -1115,7 +1115,7 @@ function makeInputHandler(state, enhance, recordGlobalInput = true) {
     const isEscape = keyId !== undefined ? keyId === "escape" : data === "\x1B";
     const isPrevious = keyId !== undefined ? keyId === "left" || keyId === "alt+<" || keyId === "alt+," || keyId === "alt+shift+," || keyId === "alt+shift+<" : isLeftArrow(data);
     const isNext = keyId !== undefined ? keyId === "right" || keyId === "alt+>" || keyId === "alt+." || keyId === "alt+shift+." || keyId === "alt+shift+>" : isRightArrow(data);
-    const isDeleteKey = keyId !== undefined ? keyId === "backspace" || keyId === "delete" : data === "\x7F" || data === "\b" || data === "\x1B[3~";
+    const isDeleteKey = keyId !== undefined ? keyId === "backspace" || keyId === "delete" || keyId === "shift+backspace" || keyId === "shift+delete" : data === "\x7F" || data === "\b" || data === "\x1B[3~";
     if (keyId === undefined && isKittyKeyRelease(data))
       return;
     if (enhance)
