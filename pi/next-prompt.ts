@@ -1076,20 +1076,20 @@ function revertEnhance(state, enhance) {
   resetEnhanceRuntime(rt);
   enhance.showHint(undefined);
 }
+function cancelEnhance(enhance) {
+  enhance.abort();
+  resetEnhanceRuntime(enhance.runtime);
+  enhance.showHint(undefined);
+}
+function checkEnhanceEdit(state, enhance) {
+  const rt = enhance.runtime;
+  if (rt.showing === "none" && !rt.pending && !rt.order)
+    return;
+  const displayed = rt.showing === "enhanced" ? rt.enhanced : rt.original;
+  if (state.getEditorText() !== displayed)
+    cancelEnhance(enhance);
+}
 function makeInputHandler(state, enhance, recordGlobalInput = true) {
-  const checkEnhanceEdit = () => {
-    if (!enhance)
-      return;
-    const rt = enhance.runtime;
-    if (rt.showing === "none" && !rt.pending && !rt.order)
-      return;
-    const displayed = rt.showing === "enhanced" ? rt.enhanced : rt.original;
-    if (state.getEditorText() === displayed)
-      return;
-    enhance.abort();
-    resetEnhanceRuntime(rt);
-    enhance.showHint(undefined);
-  };
   return (data, keyId, observeEscape = false) => {
     const markGlobalInput = () => {
       if (!recordGlobalInput)
@@ -1108,7 +1108,8 @@ function makeInputHandler(state, enhance, recordGlobalInput = true) {
     const isDeleteKey = keyId !== undefined ? keyId === "backspace" || keyId === "delete" : data === "\x7F" || data === "\b" || data === "\x1B[3~";
     if (keyId === undefined && isKittyKeyRelease(data))
       return;
-    checkEnhanceEdit();
+    if (enhance)
+      checkEnhanceEdit(state, enhance);
     if (enhance?.enabled) {
       if (pressed(enhance.key)) {
         handleEnhanceKey(state, enhance);
@@ -1149,14 +1150,15 @@ function makeInputHandler(state, enhance, recordGlobalInput = true) {
       state.requestSuggest?.();
       return { consume: true };
     }
-    if (enhance?.runtime.original !== undefined)
-      queueMicrotask(checkEnhanceEdit);
-    invalidateForEdit(state, editorTextBefore, isDeleteKey);
+    invalidateForEdit(state, editorTextBefore, isDeleteKey, enhance);
     markGlobalInput();
     return;
   };
 }
-function invalidateForEdit(state, editorTextBefore, isDeleteKey) {
+function invalidateForEdit(state, editorTextBefore, isDeleteKey, enhance) {
+  if (enhance?.runtime.original !== undefined) {
+    queueMicrotask(() => checkEnhanceEdit(state, enhance));
+  }
   if (state.suggestion || !isDeleteKey)
     dismissSuggestion(state);
   state.inputGeneration += 1;
@@ -1448,7 +1450,6 @@ function nextPromptExtension(pi) {
     const composerKeyHandler = ctx.ui.composer?.addKeyHandler;
     if (composerKeyHandler) {
       const handleKey = makeInputHandler(state, enhance, false);
-      const decodeKey = currentHost().decodeKey;
       let composerHadLastKey = true;
       const unsubComposer = composerKeyHandler((key) => {
         composerHadLastKey = true;
@@ -1458,17 +1459,23 @@ function nextPromptExtension(pi) {
       });
       const unsubRaw = ctx.ui.onTerminalInput((data) => {
         if (data.startsWith("\x1B[200~")) {
-          invalidateForEdit(state, state.getEditorText(), false);
+          invalidateForEdit(state, state.getEditorText(), false, enhance);
           return;
         }
-        const key = decodeKey?.(data);
-        if (key?.kind === "release")
+        if (isKittyKeyRelease(data))
           return;
         const composerFocused = composerHadLastKey;
         composerHadLastKey = false;
         if (!composerFocused)
           return;
-        const preempted = key?.id === "escape" ? "escape" : key?.id === "left" && state.suggestion && state.isIdleGetter() && state.getEditorText().length === 0 ? "left" : undefined;
+        const encodedEscape = /^\x1b\[27(?:;1(?::[12])?)?u$/.test(data);
+        if (encodedEscape || /^\x1b\[57417(?:;1(?::[12])?)?u$/.test(data)) {
+          if (encodedEscape && enhance.runtime.pending)
+            cancelEnhance(enhance);
+          invalidateForEdit(state, state.getEditorText(), false, enhance);
+          return;
+        }
+        const preempted = data === "\x1B" ? "escape" : (data === "\x1B[D" || data === "\x1BOD") && state.suggestion && state.isIdleGetter() && state.getEditorText().length === 0 ? "left" : undefined;
         if (!preempted || !handleKey(data, preempted, preempted === "escape")?.consume)
           return;
         composerHadLastKey = true;
@@ -1768,7 +1775,7 @@ function nextPromptExtension(pi) {
     const editorText = step?.editorText ?? text;
     const legacyMarker = /\[(?:Paste|Image|Video) #\d+(?:,[^\]\r\n]*)?\]/;
     const ompComposer = host === "omp" && ctx.ui.composer?.addKeyHandler !== undefined;
-    if (ompComposer ? / #\d+/.test(text) : legacyMarker.test(text) || legacyMarker.test(editorText)) {
+    if (host === "omp" && (ompComposer ? / #\d+/.test(text) : legacyMarker.test(text) || legacyMarker.test(editorText))) {
       ctx.ui.notify(ompComposer ? "next-prompt: enhance skipped: the draft contains a numbered reference that may be an attachment" : "next-prompt: enhance skipped: the draft holds a collapsed paste or attachment; expand or remove it first", "info");
       return;
     }

@@ -132,27 +132,10 @@ const omp19KeyAliases = new Map([
 	["pageup", "pageUp"],
 ]);
 
-const omp19DecodedKeys = new Map<string, NonNullable<ReturnType<NonNullable<HostAdapter["decodeKey"]>>>>([
-	["\x1b", { id: "escape", kind: "press" }],
-	["\x1b[27u", { id: "escape", kind: "press" }],
-	["\x1b[27;1:2u", { id: "escape", kind: "repeat" }],
-	["\x1b[27;1:3u", { id: "escape", kind: "release" }],
-	["\x1b[D", { id: "left", kind: "press" }],
-	["\x1bOD", { id: "left", kind: "press" }],
-	["\x1b[57417u", { id: "left", kind: "press" }],
-	["\x1b[57417;1:2u", { id: "left", kind: "repeat" }],
-	["\x1b[57417;1:3u", { id: "left", kind: "release" }],
-	["\x1b[1;5D", { id: "ctrl+left", kind: "press" }],
-	["\x1b,", { id: "alt+,", kind: "press" }],
-	["\x1b<", { id: "alt+<", kind: "press" }],
-	["\x1b[44:60;4u", { id: "alt+shift+,", kind: "press" }],
-]);
-
 const omp19TestAdapter: HostAdapter = {
 	configDirName: ".omp",
 	getAgentDir: () => process.env.PI_CODING_AGENT_DIR!,
 	canonicalKeyId: (keyId) => omp19KeyAliases.get(keyId) ?? keyId,
-	decodeKey: (data) => omp19DecodedKeys.get(data) ?? null,
 	visibleWidth,
 	truncateToWidth: (text, maxWidth) => truncateToWidth(text, maxWidth, ""),
 };
@@ -5583,6 +5566,17 @@ describe("enhance key handling (onTerminalInput)", () => {
 		]);
 	});
 
+	test("EN18-pi: Ctrl+Up enhances literal OMP markers in the Pi draft", async () => {
+		const { fake } = await setup({
+			completeResult: textReply("Explain the literal image marker."),
+		});
+		fake.setEditorText("/enhance Explain [Image #1] in this example.");
+		expect(fake.inputHandler!(ENHANCE_KEY)).toEqual({ consume: true });
+		await sleep(0);
+		expect(fake.calls.complete).toHaveLength(1);
+		expect(fake.editorText).toBe("Explain the literal image marker.");
+	});
+
 	test("EN19-omp: the legacy editor enhances ordinary numbered references", async () => {
 		const { fake } = await setupOmp({
 			completeSimpleResult: textReply("Review the second configuration file."),
@@ -6311,12 +6305,6 @@ describe("OMP 19 composer input surface", () => {
 		expect(fake.widgetContent?.[0]).toContain("B");
 		expect(fake.deliverRaw("\x1bOD")).toEqual({ consume: true });
 		expect(fake.widgetContent?.[0]).toContain("A");
-		expect(fake.deliverRaw("\x1b[57417;1:3u")).toBeUndefined();
-		expect(fake.widgetContent?.[0]).toContain("A");
-		expect(fake.deliverRaw("\x1b[57417u")).toEqual({ consume: true });
-		expect(fake.widgetContent?.[0]).toContain("B");
-		expect(fake.deliverRaw("\x1b[57417;1:2u")).toEqual({ consume: true });
-		expect(fake.widgetContent?.[0]).toContain("A");
 		// A host chord the composer never sees (e.g. opening an overlay) ends
 		// command consumption through the raw hook.
 		expect(fake.deliverRaw("\x1bM")).toBe(undefined);
@@ -6400,6 +6388,38 @@ describe("OMP 19 composer input surface", () => {
 		expect(fake.widgetContent).toBeUndefined();
 	});
 
+	test.each(["pending", "completed"] as const)("C4b: bracketed paste clears a %s enhancement after editing", async (phase) => {
+		let finish!: (result: ReturnType<typeof textReply>) => void;
+		const response = new Promise<ReturnType<typeof textReply>>((resolve) => { finish = resolve; });
+		const rewrite = textReply("Explain the parser.");
+		const { fake } = await setupOmp({
+			composerOnly: true,
+			completeSimpleResult: phase === "pending" ? response : rewrite,
+		});
+		const original = "/enhance explain parser";
+		fake.setEditorText(original);
+		expect(fake.deliverKey("ctrl+up", ENHANCE_KEY)).toBe(true);
+		const beforePaste = phase === "pending" ? original : "Explain the parser.";
+		const pastedDraft = beforePaste + " Include examples.";
+		try {
+			await sleep(0);
+			const signal = fake.calls.ompComplete[0]?.signal;
+			expect(fake.editorText).toBe(beforePaste);
+			expect(fake.widgetContent?.[0]).toContain(
+				phase === "pending" ? "enhancing" : "Esc to revert",
+			);
+			expect(fake.deliverRaw("\x1b[200~ Include examples.\x1b[201~")).toBeUndefined();
+			fake.setEditorText(pastedDraft);
+			await Promise.resolve();
+			expect(fake.widgetContent).toBeUndefined();
+			if (phase === "pending") expect(signal?.aborted).toBe(true);
+		} finally {
+			finish(rewrite);
+		}
+		await sleep(0);
+		expect(fake.editorText).toBe(pastedDraft);
+	});
+
 	test("C5: host-normalized config ids accept on the canonical id", async () => {
 		writeFileSync(
 			join(process.env.PI_CODING_AGENT_DIR!, "next-prompt.json"),
@@ -6426,7 +6446,7 @@ describe("OMP 19 composer input surface", () => {
 		["raw legacy", "\x1b"],
 		["raw Kitty press", "\x1b[27u"],
 		["raw Kitty repeat", "\x1b[27;1:2u"],
-	] as const)("C6: %s Escape reverts an enhanced draft", async (path, raw) => {
+	] as const)("C6: %s Escape honors the revert boundary", async (path, raw) => {
 		const { fake } = await setupOmp({
 			composerOnly: true,
 			completeSimpleResults: [
@@ -6449,9 +6469,13 @@ describe("OMP 19 composer input surface", () => {
 		} else {
 			expect(fake.deliverRaw("\x1b[27;1:3u")).toBeUndefined();
 			expect(fake.editorText).toBe("Fix the parser bug.");
-			expect(fake.deliverRaw(raw)).toEqual({ consume: true });
+			expect(fake.deliverRaw(raw)).toEqual(
+				path === "raw legacy" ? { consume: true } : undefined,
+			);
 		}
-		expect(fake.editorText).toBe("fix teh parser bug");
+		expect(fake.editorText).toBe(
+			path.startsWith("raw Kitty") ? "Fix the parser bug." : "fix teh parser bug",
+		);
 	});
 
 	test("C7: return and tab aliases cannot take submit or autocomplete", async () => {
@@ -6523,11 +6547,18 @@ describe("OMP 19 composer input surface", () => {
 		expect(fake.editorText).toBe("Track down the regression and add a test.");
 	});
 
-	test("C9: host-preempted Escape dismisses a suggestion and passes through", async () => {
+	test.each([
+		["legacy Escape", "\x1b"],
+		["encoded Escape press", "\x1b[27;1:1u"],
+		["encoded Escape repeat", "\x1b[27;1:2u"],
+		["keypad Left press", "\x1b[57417u"],
+		["keypad Left explicit press", "\x1b[57417;1:1u"],
+		["keypad Left repeat", "\x1b[57417;1:2u"],
+	] as const)("C9: host-preempted %s dismisses a suggestion and passes through", async (key, raw) => {
 		writeFile(tmpHome, "next-prompt.json", JSON.stringify({
 			enabled: true,
-			acceptKey: "escape",
-			suggestKey: "escape",
+			acceptKey: key.startsWith("keypad") ? "left" : "escape",
+			suggestKey: key.startsWith("keypad") ? "left" : "escape",
 			enhanceEnabled: false,
 		}));
 		const { fake } = await setupOmp({
@@ -6536,7 +6567,9 @@ describe("OMP 19 composer input surface", () => {
 		});
 		await fake.handlers.get("agent_end")!({}, fake.ctx);
 		expect(fake.widgetContent).toBeDefined();
-		expect(fake.deliverRaw("\x1b")).toBeUndefined();
+		expect(fake.deliverRaw("\x1b[57417;1:3u")).toBeUndefined();
+		expect(fake.widgetContent).toBeDefined();
+		expect(fake.deliverRaw(raw)).toBeUndefined();
 		expect(fake.widgetContent).toBeUndefined();
 		expect(fake.editorText).toBe("");
 		await sleep(0);

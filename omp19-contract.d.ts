@@ -9,10 +9,6 @@
  * These declarations type the two host exports the OMP 19 entry consumes;
  * the real implementations come from the host at runtime.
  */
-declare module "@earendil-works/pi-coding-agent" {
-	export function canonicalKeyId(key: string): string;
-}
-
 declare module "@oh-my-pi/pi-tui/text/width" {
 	export function visibleWidth(text: string): number;
 	export function truncate(
@@ -23,11 +19,3 @@ declare module "@oh-my-pi/pi-tui/text/width" {
 	): string;
 }
 
-declare module "@oh-my-pi/pi-tui/driver/input/keys" {
-	export function decodeKey(
-		data: string,
-		context: { kitty: boolean; backspaceIsCtrl: boolean },
-	): { id: string; kind: "press" | "repeat" | "release" } | null;
-}
-
-export {};

@@ -132,10 +132,10 @@ alone keeps it. The next press after a change classifies the edited draft.
   (see Security). No separate prompt appears for a different destination.
 - The key works on a draft even while the agent is running. Submitting, a new
   turn, or agent start aborts in-flight enhancement.
-- Expand or remove attachments before pressing the key. The enhancer skips
-  drafts with bracketed attachment markers and shows a notice. OMP 19 only
-  exposes the draft text, so the enhancer also treats text such as ` #12` as
-  a possible attachment chip.
+- On OMP, expand or remove attachments before pressing the key. The enhancer
+  skips drafts with attachment markers and shows a notice. OMP 19 exposes
+  attachment chips as draft text, so a numbered reference such as ` #12` may
+  also block enhancement.
 - Disable with `"enhanceEnabled": false`.
 
 ### Override the mode
@@ -305,9 +305,9 @@ comes from the host's `CONFIG_DIR_NAME`:
 | `enabled` | `false` | **Per-session default (opt-in).** Whether a session *starts* with the extension on. A `false` default installs no key handler or custom editor and makes no background model call until you run `/autosuggest-reply on`; the registered settle handler remains gated to a no-op. The live command overrides this per session. Project config overrides global. Headless/background sessions (including subagents) never compute regardless. |
 | `model` | current model (`ctx.model`) | `{ provider, model }`. If the configured model isn't found, pi notifies once (`warning`) and falls back to the current model. |
 | `thinking` | unset | Reasoning level for the suggestion model: `"minimal"`/`"low"`/`"medium"`/`"high"`/`"xhigh"`/`"max"`. Set `"low"` for faster suggestions. Passed as `reasoning` to the model call. |
-| `acceptKey` | `"enter"` | Any pi-tui `KeyId` (e.g. `"enter"`, `"alt+/"`, `"ctrl+space"`). Intercepted **before** the base editor. Accept only fires when a suggestion is showing and the editor is empty, so the first Enter fills the box and a second Enter submits. |
+| `acceptKey` | `"enter"` | A pi-tui `KeyId` available to the extension (e.g. `"enter"`, `"alt+/"`, `"ctrl+space"`). Accept fires when a suggestion is showing and the editor is empty, so the first Enter fills the box and a second Enter submits. |
 | `autoSuggest` | `true` | Settled turns auto-compute suggestions. Set `false` for manual-only mode: no model call on settle, only via `suggestKey` or `/autosuggest-reply suggest`. Zero background quota otherwise. |
-| `suggestKey` | `"ctrl+down"` | Any pi-tui `KeyId` that computes one batch on demand. Fires only while idle with an empty editor. `"enter"`/`"tab"` are rejected (submit/autocomplete conflicts). Prefer a non-shift key (see `enhanceKey` note). |
+| `suggestKey` | `"ctrl+down"` | A pi-tui `KeyId` available to the extension. It computes one batch on demand while idle with an empty editor. `"enter"`/`"tab"` are rejected (submit/autocomplete conflicts). OMP 19 reserves Left on an empty draft, so `"left"` cannot trigger manual suggestions there. Prefer a non-shift key (see `enhanceKey` note). |
 | `renderMode` | `"widget"` | `"widget"` (below-editor line), `"ghost"` (inline greyed text in the box), or `"both"` (inline ghost + below-editor widget). On OMP 19, `"ghost"` and `"both"` fall back to the widget and show a warning once per session. |
 | `rearmDelayMs` | `2000` | Delay (ms) before re-arming the last suggestion after the user deletes back to empty. No new model call. |
 | `systemPrompt` | built-in extractor | Config-file only (not prompted by `/autosuggest-reply configure`). Custom instructions replace the reply-format portion, but the required-reply gate is always appended and overrides conflicts. See `SYSTEM_PROMPT` in `next-prompt.ts`. |
@@ -316,7 +316,7 @@ comes from the host's `CONFIG_DIR_NAME`:
 | `maxSuggestionChars` | `120` | Cap on the returned suggestion length (visible width; a hard code-point bound of 4× this value also applies, so zero-width payloads cannot bypass the cap). |
 | `allowCrossProvider` | `false` | Global cross-destination opt-in. When `true`, the configured suggestion model may receive text even when its provider, endpoint, or model route differs from the active model; no per-project consent dialog appears. When `false`, the extension silently falls back to the active model. Project config can never loosen a global `false`. |
 | `enhanceEnabled` | `true` | Enables the [enhance-prompt keybinding](#enhance-prompt). A privacy-invalid config disables it automatically. |
-| `enhanceKey` | `"ctrl+up"` | Any pi-tui `KeyId` for the [enhance prompt workflow](#enhance-prompt). Must differ from `acceptKey`; `"enter"`/`"tab"` are rejected. Prefer a non-shift key — a shift-bearing symbol like `alt+?` cannot match under terminals' enhanced keyboard protocols (xterm modifyOtherKeys / kitty). |
+| `enhanceKey` | `"ctrl+up"` | A pi-tui `KeyId` available to the extension for the [enhance prompt workflow](#enhance-prompt). Must differ from `acceptKey`; `"enter"`/`"tab"` are rejected. Prefer a non-shift key — a shift-bearing symbol like `alt+?` cannot match under terminals' enhanced keyboard protocols (xterm modifyOtherKeys / kitty). |
 | `enhanceSystemPrompt` | built-in | Config-file only. Overrides `ENHANCE_SYSTEM_PROMPT` for `enhance` when picked by the classifier, reached by cycling, or selected with `/enhance`. The classification-failure fallback uses built-in polish. `sharpen`, `reframe`, and the classifier use their own instructions. |
 
 ### Why `enter` is the default accept key
@@ -389,9 +389,11 @@ Mitigations:
 `enabled` value seeds the session state. When it is on—or after
 `/autosuggest-reply on`—the accept/carousel/enhance/suggest keys are wired
 editor-independently: OMP 19 matches the canonical key ids from
-`ctx.ui.composer.addKeyHandler`, plus a raw hook that only replays keys the
-composer receives (host-preempted Left/Escape) and invalidates on bracketed
-paste; Pi and OMP 18 register a global `ctx.ui.onTerminalInput` listener and
+`ctx.ui.composer.addKeyHandler`, plus a raw hook for host-preempted legacy
+Left/Escape and invalidation on bracketed paste. Host-preempted CSI-u Escape
+and Kitty keypad Left dismiss suggestions and pass through to OMP. CSI-u
+Escape also cancels pending enhancement. Pi and OMP 18 register a global
+`ctx.ui.onTerminalInput` listener and
 match the raw bytes with their host's own key matcher. Key and width helpers
 always come from the running host (see the per-host entries in `src/`,
 `omp18/`, `pi/`); this repo copies none of them. `ghost`/`both` install

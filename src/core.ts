@@ -105,7 +105,6 @@ export type HostAdapter = HostMetrics & {
 	getAgentDir(): string;
 	/** Raw terminal matcher. Pi and OMP 18 supply their own; OMP 19 reports key ids instead. */
 	matchesKey?(data: string, keyId: string): boolean;
-	decodeKey?(data: string): { id: string; kind: "press" | "repeat" | "release" } | null;
 	/** Host normalizer for configured key ids (OMP 19 `canonicalKeyId`). */
 	canonicalKeyId?(keyId: string): string;
 } & (
@@ -1965,6 +1964,19 @@ export function revertEnhance(
 	enhance.showHint(undefined);
 }
 
+function cancelEnhance(enhance: EnhanceController): void {
+	enhance.abort();
+	resetEnhanceRuntime(enhance.runtime);
+	enhance.showHint(undefined);
+}
+
+function checkEnhanceEdit(state: SuggestionState, enhance: EnhanceController): void {
+	const rt = enhance.runtime;
+	if (rt.showing === "none" && !rt.pending && !rt.order) return;
+	const displayed = rt.showing === "enhanced" ? rt.enhanced : rt.original;
+	if (state.getEditorText() !== displayed) cancelEnhance(enhance);
+}
+
 /**
  * Terminal-input handler. Accept key fills the editor; left/right (or
  * Alt+< / Alt+>) wrap this turn's batch while a suggestion is showing on an
@@ -1985,16 +1997,6 @@ function makeInputHandler(
 	enhance?: EnhanceController,
 	recordGlobalInput = true,
 ) {
-	const checkEnhanceEdit = () => {
-		if (!enhance) return;
-		const rt = enhance.runtime;
-		if (rt.showing === "none" && !rt.pending && !rt.order) return;
-		const displayed = rt.showing === "enhanced" ? rt.enhanced : rt.original;
-		if (state.getEditorText() === displayed) return;
-		enhance.abort();
-		resetEnhanceRuntime(rt);
-		enhance.showHint(undefined);
-	};
 	return (
 		data: string,
 		keyId?: string,
@@ -2031,7 +2033,7 @@ function makeInputHandler(
 		// Kitty protocol sends press then release. Release is not a real edit.
 		if (keyId === undefined && isKittyKeyRelease(data)) return undefined;
 
-		checkEnhanceEdit();
+		if (enhance) checkEnhanceEdit(state, enhance);
 
 		// Enhance: rewrite the current (non-empty) editor text in place. Placed
 		// before the empty-editor accept/carousel branches so it is never
@@ -2102,15 +2104,13 @@ function makeInputHandler(
 			return { consume: true };
 		}
 
-		if (enhance?.runtime.original !== undefined) queueMicrotask(checkEnhanceEdit);
-
 		// Non-accept key: dismiss any active suggestion, abort in-flight work,
 		// and pass the key through to the editor. A delete key arriving on an
 		// already-empty editor (backspace auto-repeat / trailing delete burst)
 		// must NOT cancel a pending re-arm — dismissSuggestion clears the
 		// re-arm timers. Every other key (Escape, up/down, printable) still
 		// cancels a pending re-arm, preserving "dismissing never re-arms".
-		invalidateForEdit(state, editorTextBefore, isDeleteKey);
+		invalidateForEdit(state, editorTextBefore, isDeleteKey, enhance);
 		// After the generation bump, so GhostEditor's fallback sees it as handled.
 		markGlobalInput();
 		return undefined;
@@ -2126,7 +2126,11 @@ function invalidateForEdit(
 	state: SuggestionState,
 	editorTextBefore: string,
 	isDeleteKey: boolean,
+	enhance?: EnhanceController,
 ): void {
+	if (enhance?.runtime.original !== undefined) {
+		queueMicrotask(() => checkEnhanceEdit(state, enhance));
+	}
 	if (state.suggestion || !isDeleteKey) dismissSuggestion(state);
 	state.inputGeneration += 1;
 	state.abortInflight();
@@ -2832,7 +2836,6 @@ function nextPromptExtension(pi: ExtensionAPI): void {
 		const composerKeyHandler = ctx.ui.composer?.addKeyHandler;
 		if (composerKeyHandler) {
 			const handleKey = makeInputHandler(state, enhance, false);
-			const decodeKey = currentHost().decodeKey;
 			let composerHadLastKey = true;
 			const unsubComposer = composerKeyHandler((key) => {
 				composerHadLastKey = true;
@@ -2841,19 +2844,24 @@ function nextPromptExtension(pi: ExtensionAPI): void {
 			});
 			const unsubRaw = ctx.ui.onTerminalInput((data) => {
 				if (data.startsWith("\x1b[200~")) {
-					invalidateForEdit(state, state.getEditorText(), false);
+					invalidateForEdit(state, state.getEditorText(), false, enhance);
 					return undefined;
 				}
-				const key = decodeKey?.(data);
-				if (key?.kind === "release") return undefined;
+				if (isKittyKeyRelease(data)) return undefined;
 				const composerFocused = composerHadLastKey;
 				// Cleared until the composer hook confirms it received this key.
 				composerHadLastKey = false;
 				if (!composerFocused) return undefined;
+				const encodedEscape = /^\x1b\[27(?:;1(?::[12])?)?u$/.test(data);
+				if (encodedEscape || /^\x1b\[57417(?:;1(?::[12])?)?u$/.test(data)) {
+					if (encodedEscape && enhance.runtime.pending) cancelEnhance(enhance);
+					invalidateForEdit(state, state.getEditorText(), false, enhance);
+					return undefined;
+				}
 				const preempted =
-					key?.id === "escape"
+					data === "\x1b"
 						? "escape"
-						: key?.id === "left" &&
+						: (data === "\x1b[D" || data === "\x1bOD") &&
 								state.suggestion &&
 								state.isIdleGetter() &&
 								state.getEditorText().length === 0
@@ -3298,7 +3306,9 @@ function nextPromptExtension(pi: ExtensionAPI): void {
 		const editorText = step?.editorText ?? text;
 		const legacyMarker = /\[(?:Paste|Image|Video) #\d+(?:,[^\]\r\n]*)?\]/;
 		const ompComposer = host === "omp" && ctx.ui.composer?.addKeyHandler !== undefined;
-		if (ompComposer ? / #\d+/.test(text) : legacyMarker.test(text) || legacyMarker.test(editorText)) {
+		if (host === "omp" && (ompComposer
+			? / #\d+/.test(text)
+			: legacyMarker.test(text) || legacyMarker.test(editorText))) {
 			ctx.ui.notify(
 				ompComposer
 					? "next-prompt: enhance skipped: the draft contains a numbered reference that may be an attachment"
