@@ -50,7 +50,6 @@ import {
 	buildMessages,
 	buildTranscript,
 	buildEnhanceRequest,
-	configureHost,
 	configureInteractively,
 	createNextPromptExtension,
 	DEFAULT_ACCEPT_KEY,
@@ -69,6 +68,7 @@ import {
 	loadConfig,
 	loadEffectiveConfig,
 	isKittyKeyRelease,
+	omp19PreemptedKey,
 	matchesAcceptKeyRaw,
 	overlayGhost,
 	parseModelOption,
@@ -140,7 +140,7 @@ const omp19TestAdapter: HostAdapter = {
 	truncateToWidth: (text, maxWidth) => truncateToWidth(text, maxWidth, ""),
 };
 
-configureHost(piTestAdapter);
+createNextPromptExtension(piTestAdapter);
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -2427,6 +2427,11 @@ function makeOmpFake(opts: {
 		selects: [] as Array<[string, string[]]>,
 	};
 	let editorText = "";
+	const decorators = new Set<(text: string) => readonly never[]>();
+	const setEditorText = (text: string) => {
+		editorText = text;
+		for (const decorate of decorators) decorate(text);
+	};
 	let inputHandler:
 		| ((data: string) => { consume?: boolean } | undefined)
 		| undefined;
@@ -2525,6 +2530,10 @@ function makeOmpFake(opts: {
 			...(opts.composerOnly
 				? {
 						composer: {
+							addDecorator: (decorate: (text: string) => readonly never[]) => {
+								decorators.add(decorate);
+								return () => { decorators.delete(decorate); };
+							},
 							addKeyHandler: (
 								handler: (key: {
 									id: string;
@@ -2556,9 +2565,7 @@ function makeOmpFake(opts: {
 				};
 			},
 			getEditorText: () => editorText,
-			setEditorText: (text: string) => {
-				editorText = text;
-			},
+			setEditorText,
 			setWidget: (
 				_key: string,
 				content: string[] | undefined,
@@ -2637,9 +2644,7 @@ function makeOmpFake(opts: {
 		get editorText() {
 			return editorText;
 		},
-		setEditorText: (t: string) => {
-			editorText = t;
-		},
+		setEditorText,
 		get inputHandler() {
 			return inputHandler;
 		},
@@ -6235,12 +6240,39 @@ describe("host adapter oracles", () => {
 			else process.env.PI_TUI_RAW_BACKSPACE_IS_CTRL = originalOverride;
 			if (originalWindowsTerminal === undefined) delete process.env.WT_SESSION;
 			else process.env.WT_SESSION = originalWindowsTerminal;
-			configureHost(piTestAdapter);
+			createNextPromptExtension(piTestAdapter);
 		}
 	});
 });
 
 describe("OMP 19 composer input surface", () => {
+	test.each([
+		["\x1b", "escape"],
+		["\x1b[D", "left"],
+		["\x1bOD", "left"],
+		["\x1b[27u", "escape"],
+		["\x1b[27;1:1u", "escape"],
+		["\x1b[27;1:2u", "escape"],
+		["\x1b[27;1:3u", undefined],
+		["\x1b[27;65:1u", "escape"],
+		["\x1b[27;129:2u", "escape"],
+		["\x1b[27;193:3u", undefined],
+		["\x1b[27;1;27~", "escape"],
+		["\x1b[57417u", "left"],
+		["\x1b[57417;1:1u", "left"],
+		["\x1b[57417;1:2u", "left"],
+		["\x1b[57417;1:3u", undefined],
+		["\x1b[57417;193:2u", "left"],
+		["\x1b[57417;65:3u", undefined],
+		["\x1b[1;193:2D", "left"],
+		["\x1b[1;129:3D", undefined],
+		["\x1b[1;5D", undefined],
+		["\x1b[27;3u", undefined],
+		["\x1b[57418u", undefined],
+	] as const)("OMP 19 preempted key identity for %j", (raw, key) => {
+		expect(omp19PreemptedKey(raw)).toBe(key);
+	});
+
 	test("C1: composer Enter accepts a suggestion with the return alias", async () => {
 		writeFile(tmpHome, "next-prompt.json", JSON.stringify({
 			enabled: true,
@@ -6304,6 +6336,12 @@ describe("OMP 19 composer input surface", () => {
 		expect(fake.deliverRaw("\x1b[D")).toEqual({ consume: true });
 		expect(fake.widgetContent?.[0]).toContain("B");
 		expect(fake.deliverRaw("\x1bOD")).toEqual({ consume: true });
+		expect(fake.widgetContent?.[0]).toContain("A");
+		expect(fake.deliverRaw("\x1b[57417;193:3u")).toBeUndefined();
+		expect(fake.widgetContent?.[0]).toContain("A");
+		expect(fake.deliverRaw("\x1b[57417u")).toEqual({ consume: true });
+		expect(fake.widgetContent?.[0]).toContain("B");
+		expect(fake.deliverRaw("\x1b[1;193:2D")).toEqual({ consume: true });
 		expect(fake.widgetContent?.[0]).toContain("A");
 		// A host chord the composer never sees (e.g. opening an overlay) ends
 		// command consumption through the raw hook.
@@ -6371,7 +6409,7 @@ describe("OMP 19 composer input surface", () => {
 		expect(fake.calls.notifies.at(-1)?.[0]).toContain(`render ${renderMode}`);
 	});
 
-	test("C4: bracketed paste invalidates without consuming", async () => {
+	test("C4: bracketed paste dismisses a suggestion only after the draft changes", async () => {
 		const { fake } = await setupOmp({
 			branch: [userEntry("q"), assistantEntry("pick A or B?")],
 			composerOnly: true,
@@ -6385,6 +6423,10 @@ describe("OMP 19 composer input surface", () => {
 		await fake.handlers.get("agent_end")!({}, fake.ctx);
 		expect(fake.widgetContent?.[0]).toContain("A");
 		expect(fake.deliverRaw("\x1b[200~pasted\x1b[201~")).toBe(undefined);
+		await sleep(0);
+		expect(fake.widgetContent?.[0]).toContain("A");
+		fake.setEditorText("pasted");
+		await sleep(0);
 		expect(fake.widgetContent).toBeUndefined();
 	});
 
@@ -6409,8 +6451,12 @@ describe("OMP 19 composer input surface", () => {
 				phase === "pending" ? "enhancing" : "Esc to revert",
 			);
 			expect(fake.deliverRaw("\x1b[200~ Include examples.\x1b[201~")).toBeUndefined();
+			const beforeInsertion = fake.widgetContent;
+			await sleep(0);
+			expect(fake.widgetContent).toEqual(beforeInsertion);
+			if (phase === "pending") expect(signal?.aborted).toBe(false);
 			fake.setEditorText(pastedDraft);
-			await Promise.resolve();
+			await sleep(0);
 			expect(fake.widgetContent).toBeUndefined();
 			if (phase === "pending") expect(signal?.aborted).toBe(true);
 		} finally {
@@ -6446,6 +6492,7 @@ describe("OMP 19 composer input surface", () => {
 		["raw legacy", "\x1b"],
 		["raw Kitty press", "\x1b[27u"],
 		["raw Kitty repeat", "\x1b[27;1:2u"],
+		["raw Kitty lock bits", "\x1b[27;193:2u"],
 	] as const)("C6: %s Escape honors the revert boundary", async (path, raw) => {
 		const { fake } = await setupOmp({
 			composerOnly: true,
@@ -6469,13 +6516,9 @@ describe("OMP 19 composer input surface", () => {
 		} else {
 			expect(fake.deliverRaw("\x1b[27;1:3u")).toBeUndefined();
 			expect(fake.editorText).toBe("Fix the parser bug.");
-			expect(fake.deliverRaw(raw)).toEqual(
-				path === "raw legacy" ? { consume: true } : undefined,
-			);
+			expect(fake.deliverRaw(raw)).toEqual({ consume: true });
 		}
-		expect(fake.editorText).toBe(
-			path.startsWith("raw Kitty") ? "Fix the parser bug." : "fix teh parser bug",
-		);
+		expect(fake.editorText).toBe("fix teh parser bug");
 	});
 
 	test("C7: return and tab aliases cannot take submit or autocomplete", async () => {
@@ -6551,14 +6594,12 @@ describe("OMP 19 composer input surface", () => {
 		["legacy Escape", "\x1b"],
 		["encoded Escape press", "\x1b[27;1:1u"],
 		["encoded Escape repeat", "\x1b[27;1:2u"],
-		["keypad Left press", "\x1b[57417u"],
-		["keypad Left explicit press", "\x1b[57417;1:1u"],
-		["keypad Left repeat", "\x1b[57417;1:2u"],
-	] as const)("C9: host-preempted %s dismisses a suggestion and passes through", async (key, raw) => {
+
+	] as const)("C9: host-preempted %s dismisses a suggestion and passes through", async (_key, raw) => {
 		writeFile(tmpHome, "next-prompt.json", JSON.stringify({
 			enabled: true,
-			acceptKey: key.startsWith("keypad") ? "left" : "escape",
-			suggestKey: key.startsWith("keypad") ? "left" : "escape",
+			acceptKey: "escape",
+			suggestKey: "escape",
 			enhanceEnabled: false,
 		}));
 		const { fake } = await setupOmp({

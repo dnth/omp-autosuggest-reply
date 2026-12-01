@@ -30,9 +30,6 @@ import {
 } from "fs";
 import { dirname, join } from "path";
 var activeHost;
-function configureHost(adapter) {
-  activeHost = adapter;
-}
 function currentHost() {
   if (!activeHost) {
     throw new Error("next-prompt: host adapter not configured");
@@ -112,6 +109,21 @@ function matchesAcceptKeyRaw(data, acceptKey) {
 }
 function isKittyKeyRelease(data) {
   return /^\x1b\[[\d:;]*:3[u~ABCDHF]$/.test(data);
+}
+function omp19PreemptedKey(data) {
+  if (data === "\x1B")
+    return "escape";
+  if (data === "\x1BOD")
+    return "left";
+  const csiU = /^\x1b\[(27|57417)(?::\d*){0,2}(?:;(\d*)(?::[12])?(?:;[\d:]+)?)?u$/.exec(data);
+  const arrow = csiU ? null : /^\x1b\[(?:\d*;(\d*)(?::[12])?)?D$/.exec(data);
+  const otherEscape = csiU || arrow ? null : /^\x1b\[27;(\d+);27~$/.exec(data);
+  if (!csiU && !arrow && !otherEscape)
+    return;
+  const modifiers = Number((csiU?.[2] ?? arrow?.[1] ?? otherEscape?.[1]) || "1");
+  if (modifiers < 1 || modifiers > 193 || (modifiers - 1 & ~192) !== 0)
+    return;
+  return csiU?.[1] === "27" || otherEscape ? "escape" : "left";
 }
 function loadConfig(cwd, opts = {}) {
   return loadConfigDetailed(cwd, opts).cfg;
@@ -1076,18 +1088,16 @@ function revertEnhance(state, enhance) {
   resetEnhanceRuntime(rt);
   enhance.showHint(undefined);
 }
-function cancelEnhance(enhance) {
-  enhance.abort();
-  resetEnhanceRuntime(enhance.runtime);
-  enhance.showHint(undefined);
-}
 function checkEnhanceEdit(state, enhance) {
   const rt = enhance.runtime;
   if (rt.showing === "none" && !rt.pending && !rt.order)
     return;
   const displayed = rt.showing === "enhanced" ? rt.enhanced : rt.original;
-  if (state.getEditorText() !== displayed)
-    cancelEnhance(enhance);
+  if (state.getEditorText() === displayed)
+    return;
+  enhance.abort();
+  resetEnhanceRuntime(rt);
+  enhance.showHint(undefined);
 }
 function makeInputHandler(state, enhance, recordGlobalInput = true) {
   return (data, keyId, observeEscape = false) => {
@@ -1334,6 +1344,7 @@ function nextPromptExtension(pi) {
       ghostUnavailableNotified = true;
       ctx.ui.notify("next-prompt: this OMP version removed the custom-editor API; ghost mode is unavailable, using the widget below the input", "warning");
     }
+    let pendingPaste;
     const state = {
       suggestion: "",
       lastSuggestion: "",
@@ -1351,7 +1362,10 @@ function nextPromptExtension(pi) {
       inputGeneration: 0,
       isIdleGetter: () => ctx.isIdle(),
       getEditorText: () => ctx.ui.getEditorText(),
-      setEditorText: (text) => ctx.ui.setEditorText(text),
+      setEditorText: (text) => {
+        pendingPaste = undefined;
+        ctx.ui.setEditorText(text);
+      },
       publishWidget,
       renderGhost: undefined,
       fallbackToWidget: undefined,
@@ -1455,11 +1469,26 @@ function nextPromptExtension(pi) {
         composerHadLastKey = true;
         if (key.kind === "release")
           return false;
+        pendingPaste = undefined;
         return handleKey(key.raw, key.id)?.consume === true;
+      });
+      const unsubDecorator = ctx.ui.composer?.addDecorator?.((text) => {
+        const paste = pendingPaste;
+        if (!paste || paste.before === text)
+          return [];
+        pendingPaste = undefined;
+        queueMicrotask(() => {
+          if (ref.state !== state || state.inputGeneration !== paste.generation)
+            return;
+          invalidateForEdit(state, paste.before, false, enhance);
+        });
+        return [];
       });
       const unsubRaw = ctx.ui.onTerminalInput((data) => {
         if (data.startsWith("\x1B[200~")) {
-          invalidateForEdit(state, state.getEditorText(), false, enhance);
+          if (pendingPaste?.generation !== state.inputGeneration) {
+            pendingPaste = { before: state.getEditorText(), generation: state.inputGeneration };
+          }
           return;
         }
         if (isKittyKeyRelease(data))
@@ -1468,20 +1497,17 @@ function nextPromptExtension(pi) {
         composerHadLastKey = false;
         if (!composerFocused)
           return;
-        const encodedEscape = /^\x1b\[27(?:;1(?::[12])?)?u$/.test(data);
-        if (encodedEscape || /^\x1b\[57417(?:;1(?::[12])?)?u$/.test(data)) {
-          if (encodedEscape && enhance.runtime.pending)
-            cancelEnhance(enhance);
-          invalidateForEdit(state, state.getEditorText(), false, enhance);
+        const preempted = omp19PreemptedKey(data);
+        if (preempted === "left" && (!state.suggestion || !state.isIdleGetter() || state.getEditorText().length !== 0))
           return;
-        }
-        const preempted = data === "\x1B" ? "escape" : (data === "\x1B[D" || data === "\x1BOD") && state.suggestion && state.isIdleGetter() && state.getEditorText().length === 0 ? "left" : undefined;
         if (!preempted || !handleKey(data, preempted, preempted === "escape")?.consume)
           return;
         composerHadLastKey = true;
         return { consume: true };
       });
       ref.unsubInput = () => {
+        pendingPaste = undefined;
+        unsubDecorator?.();
         unsubComposer();
         unsubRaw();
       };
@@ -1877,12 +1903,12 @@ function nextPromptExtension(pi) {
     const editorMatches = ctx.ui.getEditorText() === editorText;
     if (enhanced.length > 0 && !unchanged && editorMatches) {
       if (alreadyClear && request.explicit) {
-        ctx.ui.setEditorText(request.body);
+        state.setEditorText(request.body);
       } else if (!alreadyClear) {
         rt.enhanced = enhanced;
         rt.mode = mode;
         rt.showing = "enhanced";
-        ctx.ui.setEditorText(enhanced);
+        state.setEditorText(enhanced);
       }
     }
     if (auto && editorMatches) {
@@ -2018,7 +2044,7 @@ function nextPromptExtension(pi) {
   });
 }
 function createNextPromptExtension(adapter) {
-  configureHost(adapter);
+  activeHost = adapter;
   return nextPromptExtension;
 }
 async function configureInteractively(ctx, current) {
@@ -2116,7 +2142,6 @@ export {
   buildEnhanceRequest,
   buildMessages,
   buildTranscript,
-  configureHost,
   configureInteractively,
   createNextPromptExtension,
   entry_pi_default as default,
@@ -2135,6 +2160,7 @@ export {
   loadConfigDetailed,
   loadEffectiveConfig,
   matchesAcceptKeyRaw,
+  omp19PreemptedKey,
   overlayGhost,
   parseModelOption,
   parseSuggestionBatch,

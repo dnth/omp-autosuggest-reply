@@ -114,15 +114,6 @@ export type HostAdapter = HostMetrics & {
 
 let activeHost: HostAdapter | undefined;
 
-/**
- * Install the host adapter for this module instance. Each host entry calls it
- * (through createNextPromptExtension) before any helper runs; tests call it
- * with the host they model.
- */
-export function configureHost(adapter: HostAdapter): void {
-	activeHost = adapter;
-}
-
 function currentHost(): HostAdapter {
 	if (!activeHost) {
 		throw new Error("next-prompt: host adapter not configured");
@@ -407,6 +398,18 @@ export function matchesAcceptKeyRaw(data: string, acceptKey: string): boolean {
  */
 export function isKittyKeyRelease(data: string): boolean {
 	return /^\x1b\[[\d:;]*:3[u~ABCDHF]$/.test(data);
+}
+
+export function omp19PreemptedKey(data: string): "escape" | "left" | undefined {
+	if (data === "\x1b") return "escape";
+	if (data === "\x1bOD") return "left";
+	const csiU = /^\x1b\[(27|57417)(?::\d*){0,2}(?:;(\d*)(?::[12])?(?:;[\d:]+)?)?u$/.exec(data);
+	const arrow = csiU ? null : /^\x1b\[(?:\d*;(\d*)(?::[12])?)?D$/.exec(data);
+	const otherEscape = csiU || arrow ? null : /^\x1b\[27;(\d+);27~$/.exec(data);
+	if (!csiU && !arrow && !otherEscape) return undefined;
+	const modifiers = Number((csiU?.[2] ?? arrow?.[1] ?? otherEscape?.[1]) || "1");
+	if (modifiers < 1 || modifiers > 193 || ((modifiers - 1) & ~192) !== 0) return undefined;
+	return csiU?.[1] === "27" || otherEscape ? "escape" : "left";
 }
 
 export function loadConfig(
@@ -1964,17 +1967,14 @@ export function revertEnhance(
 	enhance.showHint(undefined);
 }
 
-function cancelEnhance(enhance: EnhanceController): void {
-	enhance.abort();
-	resetEnhanceRuntime(enhance.runtime);
-	enhance.showHint(undefined);
-}
-
 function checkEnhanceEdit(state: SuggestionState, enhance: EnhanceController): void {
 	const rt = enhance.runtime;
 	if (rt.showing === "none" && !rt.pending && !rt.order) return;
 	const displayed = rt.showing === "enhanced" ? rt.enhanced : rt.original;
-	if (state.getEditorText() !== displayed) cancelEnhance(enhance);
+	if (state.getEditorText() === displayed) return;
+	enhance.abort();
+	resetEnhanceRuntime(rt);
+	enhance.showHint(undefined);
 }
 
 /**
@@ -2478,6 +2478,7 @@ export interface HostCtx extends HostContextLike {
 		 * Absent on Pi and OMP 18, which expose raw terminal input instead.
 		 */
 		composer?: {
+			addDecorator?: (decorate: (text: string) => readonly never[]) => () => void;
 			addKeyHandler?: (
 				handler: (key: {
 					id: string;
@@ -2685,6 +2686,7 @@ function nextPromptExtension(pi: ExtensionAPI): void {
 			);
 		}
 
+		let pendingPaste: { before: string; generation: number } | undefined;
 		const state: SuggestionState = {
 			suggestion: "",
 			lastSuggestion: "",
@@ -2702,7 +2704,10 @@ function nextPromptExtension(pi: ExtensionAPI): void {
 			inputGeneration: 0,
 			isIdleGetter: () => ctx.isIdle(),
 			getEditorText: () => ctx.ui.getEditorText(),
-			setEditorText: (text) => ctx.ui.setEditorText(text),
+			setEditorText: (text) => {
+				pendingPaste = undefined;
+				ctx.ui.setEditorText(text);
+			},
 			publishWidget,
 			renderGhost: undefined,
 			fallbackToWidget: undefined,
@@ -2840,11 +2845,24 @@ function nextPromptExtension(pi: ExtensionAPI): void {
 			const unsubComposer = composerKeyHandler((key) => {
 				composerHadLastKey = true;
 				if (key.kind === "release") return false;
+				pendingPaste = undefined;
 				return handleKey(key.raw, key.id)?.consume === true;
+			});
+			const unsubDecorator = ctx.ui.composer?.addDecorator?.((text) => {
+				const paste = pendingPaste;
+				if (!paste || paste.before === text) return [];
+				pendingPaste = undefined;
+				queueMicrotask(() => {
+					if (ref.state !== state || state.inputGeneration !== paste.generation) return;
+					invalidateForEdit(state, paste.before, false, enhance);
+				});
+				return [];
 			});
 			const unsubRaw = ctx.ui.onTerminalInput((data) => {
 				if (data.startsWith("\x1b[200~")) {
-					invalidateForEdit(state, state.getEditorText(), false, enhance);
+					if (pendingPaste?.generation !== state.inputGeneration) {
+						pendingPaste = { before: state.getEditorText(), generation: state.inputGeneration };
+					}
 					return undefined;
 				}
 				if (isKittyKeyRelease(data)) return undefined;
@@ -2852,27 +2870,18 @@ function nextPromptExtension(pi: ExtensionAPI): void {
 				// Cleared until the composer hook confirms it received this key.
 				composerHadLastKey = false;
 				if (!composerFocused) return undefined;
-				const encodedEscape = /^\x1b\[27(?:;1(?::[12])?)?u$/.test(data);
-				if (encodedEscape || /^\x1b\[57417(?:;1(?::[12])?)?u$/.test(data)) {
-					if (encodedEscape && enhance.runtime.pending) cancelEnhance(enhance);
-					invalidateForEdit(state, state.getEditorText(), false, enhance);
-					return undefined;
-				}
-				const preempted =
-					data === "\x1b"
-						? "escape"
-						: (data === "\x1b[D" || data === "\x1bOD") &&
-								state.suggestion &&
-								state.isIdleGetter() &&
-								state.getEditorText().length === 0
-							? "left"
-							: undefined;
+				const preempted = omp19PreemptedKey(data);
+				if (preempted === "left" && (
+					!state.suggestion || !state.isIdleGetter() || state.getEditorText().length !== 0
+				)) return undefined;
 				if (!preempted || !handleKey(data, preempted, preempted === "escape")?.consume)
 					return undefined;
 				composerHadLastKey = true;
 				return { consume: true };
 			});
 			ref.unsubInput = () => {
+				pendingPaste = undefined;
+				unsubDecorator?.();
 				unsubComposer();
 				unsubRaw();
 			};
@@ -3457,12 +3466,12 @@ function nextPromptExtension(pi: ExtensionAPI): void {
 		const editorMatches = ctx.ui.getEditorText() === editorText;
 		if (enhanced.length > 0 && !unchanged && editorMatches) {
 			if (alreadyClear && request.explicit) {
-				ctx.ui.setEditorText(request.body);
+				state.setEditorText(request.body);
 			} else if (!alreadyClear) {
 				rt.enhanced = enhanced;
 				rt.mode = mode;
 				rt.showing = "enhanced";
-				ctx.ui.setEditorText(enhanced);
+				state.setEditorText(enhanced);
 			}
 		}
 		if (auto && editorMatches) {
@@ -3659,7 +3668,7 @@ function nextPromptExtension(pi: ExtensionAPI): void {
 export function createNextPromptExtension(
 	adapter: HostAdapter,
 ): (pi: ExtensionAPI) => void {
-	configureHost(adapter);
+	activeHost = adapter;
 	return nextPromptExtension;
 }
 

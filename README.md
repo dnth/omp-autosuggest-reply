@@ -389,10 +389,10 @@ Mitigations:
 `enabled` value seeds the session state. When it is on—or after
 `/autosuggest-reply on`—the accept/carousel/enhance/suggest keys are wired
 editor-independently: OMP 19 matches the canonical key ids from
-`ctx.ui.composer.addKeyHandler`, plus a raw hook for host-preempted legacy
-Left/Escape and invalidation on bracketed paste. Host-preempted CSI-u Escape
-and Kitty keypad Left dismiss suggestions and pass through to OMP. CSI-u
-Escape also cancels pending enhancement. Pi and OMP 18 register a global
+`ctx.ui.composer.addKeyHandler`, plus a raw hook for host-preempted Left and
+Escape, including CSI-u Escape and Kitty keypad Left. Bracketed paste
+invalidates suggestions and enhancement when it changes the draft.
+Pi and OMP 18 register a global
 `ctx.ui.onTerminalInput` listener and
 match the raw bytes with their host's own key matcher. Key and width helpers
 always come from the running host (see the per-host entries in `src/`,
