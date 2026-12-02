@@ -2054,10 +2054,11 @@ function makeInputHandler(
 			if (isEscape) {
 				const rt = enhance.runtime;
 				const hasResult = rt.showing !== "none" || rt.order !== undefined;
-				if (hasResult || rt.pending) revertEnhance(state, enhance);
+				if (hasResult || (rt.pending && !observeEscape)) revertEnhance(state, enhance);
 				if (hasResult) return { consume: true };
 			}
 		}
+		if (observeEscape) return undefined;
 
 		const isAcceptKey = pressed(state.acceptKey);
 		const editorTextBefore = state.getEditorText();
@@ -2864,9 +2865,11 @@ function nextPromptExtension(pi: ExtensionAPI): void {
 		if (composerKeyHandler) {
 			const handleKey = makeInputHandler(state, enhance, false);
 			let composerHadLastKey = true;
+			let composerDispatches = 0;
 			const unsubComposer = composerKeyHandler((key) => {
 				composerHadLastKey = true;
 				if (key.kind === "release") return false;
+				composerDispatches += 1;
 				pendingPaste = undefined;
 				return handleKey(key.raw, key.id)?.consume === true;
 			});
@@ -2896,8 +2899,21 @@ function nextPromptExtension(pi: ExtensionAPI): void {
 				if (preempted === "left" && (
 					!state.suggestion || !state.isIdleGetter() || state.getEditorText().length !== 0
 				)) return undefined;
-				if (!preempted || !handleKey(data, preempted, preempted === "escape")?.consume)
+				if (!preempted) return undefined;
+				if (!handleKey(data, preempted, preempted === "escape")?.consume) {
+					if (preempted === "escape") {
+						const dispatches = composerDispatches;
+						const generation = state.inputGeneration;
+						const editorTextBefore = state.getEditorText();
+						queueMicrotask(() => {
+							if (composerDispatches !== dispatches || ref.state !== state ||
+								state.inputGeneration !== generation) return;
+							if (enhance.enabled && enhance.runtime.pending) revertEnhance(state, enhance);
+							invalidateForEdit(state, editorTextBefore, false, enhance);
+						});
+					}
 					return undefined;
+				}
 				composerHadLastKey = true;
 				return { consume: true };
 			});

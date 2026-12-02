@@ -6682,9 +6682,31 @@ describe("OMP 19 composer input surface", () => {
 		expect(fake.deliverRaw("\x1b[57417;1:3u")).toBeUndefined();
 		expect(fake.widgetContent).toBeDefined();
 		expect(fake.deliverRaw(raw)).toBeUndefined();
+		await Promise.resolve();
 		expect(fake.widgetContent).toBeUndefined();
 		expect(fake.editorText).toBe("");
 		await sleep(0);
+		expect(fake.calls.ompComplete).toHaveLength(1);
+	});
+
+	test.each(["\x1b", "\x1b[27u"])("C9b: composer Escape accepts before the raw fallback for %j", async (raw) => {
+		writeFile(tmpHome, "next-prompt.json", JSON.stringify({
+			enabled: true,
+			acceptKey: "escape",
+			suggestKey: "escape",
+		}));
+		const { fake } = await setupOmp({
+			branch: [assistantEntry("Pick an option.")],
+			composerOnly: true,
+			completeSimpleResult: textReply("Accept this."),
+		});
+		await fake.handlers.get("agent_end")!({}, fake.ctx);
+		expect(fake.widgetContent?.[0]).toContain("Accept this.");
+		expect(fake.deliverRaw(raw)).toBeUndefined();
+		expect(fake.deliverKey("escape", raw)).toBe(true);
+		await sleep(0);
+		expect(fake.editorText).toBe("Accept this.");
+		expect(fake.widgetContent).toBeUndefined();
 		expect(fake.calls.ompComplete).toHaveLength(1);
 	});
 
@@ -6707,6 +6729,7 @@ describe("OMP 19 composer input surface", () => {
 			const signal = fake.calls.ompComplete[0]?.signal;
 			expect(signal?.aborted).toBe(false);
 			expect(fake.deliverRaw("\x1b[27u")).toBeUndefined();
+			await Promise.resolve();
 			expect(signal?.aborted).toBe(true);
 		} finally {
 			finish(textReply("Late model reply."));
@@ -6738,7 +6761,10 @@ describe("OMP 19 composer input surface", () => {
 		if (repeat) expect(fake.deliverKey(lastKey, repeat, "repeat")).toBe(false);
 		vi.advanceTimersByTime(50);
 		if (repeat) expect(fake.deliverKey(lastKey, repeat, "repeat")).toBe(false);
-		else expect(fake.deliverRaw("\x1b")).toBeUndefined();
+		else {
+			expect(fake.deliverRaw("\x1b")).toBeUndefined();
+			await Promise.resolve();
+		}
 		vi.advanceTimersByTime(2500);
 		if (lastKey === "escape") expect(fake.widgetContent).toBeUndefined();
 		else expect(fake.widgetContent?.[0]).toContain("A");

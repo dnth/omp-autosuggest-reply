@@ -170,7 +170,9 @@ enable each interactive session with `/autosuggest-reply on`.
   ghost text in the input box after the caret (empty editor), with a usable
   widget in `both`; accept fills the editor exactly once; delete-to-empty
   re-arms the last suggestion after `rearmDelayMs` without a second model call;
-  ghost render failure falls back to the default editor + widget.
+  ghost render failure falls back to the widget. OMP 18 restores the default
+  editor. Pi restores the captured prior editor if next-prompt still owns
+  the editor.
 - [ ] (OMP 19) With `renderMode: "ghost"` or `"both"`, the session warns once and
   renders the widget below the input; no editor is replaced. With `"widget"` the
   warning does not appear.
