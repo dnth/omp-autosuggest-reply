@@ -14,8 +14,7 @@
  * All three render modes run on Pi and OMP 18. OMP 19 removed the custom-editor
  * API, so `ghost`/`both` start as `widget` there with a one-time warning. On Pi
  * a ghost failure restores the captured prior owner; OMP 18 restores the default
- * editor, and another custom-editor extension installed first in the same OMP
- * session is not detected (last installer wins).
+ * editor and can detect an existing owner when the host exposes its getter.
  * The accept key (default `enter`, configurable) is handled editor-independently:
  * OMP 19 reports canonical key ids through `ctx.ui.composer.addKeyHandler`; Pi
  * and OMP 18 register a global `ctx.ui.onTerminalInput` listener fed by the
@@ -50,9 +49,8 @@
  *   - completion transport: Pi `modelRegistry.complete` vs OMP
  *     `completeSimple` from the remapped legacy pi-ai module + the registry's
  *     auth resolver;
- *   - editor ownership: Pi can capture/restore `getEditorComponent()`; OMP 18
- *     has no such API, and OMP 19 removed custom editors entirely, hence the
- *     widget fallback there;
+ *   - editor ownership: Pi can capture/restore the owner; OMP 18.22.2
+ *     can detect the owner and restores the default editor. OMP 19 uses the widget;
  *   - input surface: Pi and OMP 18 deliver raw terminal bytes
  *     (`ctx.ui.onTerminalInput`); OMP 19 delivers decoded key ids
  *     (`ctx.ui.composer.addKeyHandler`);
@@ -107,7 +105,7 @@ export type HostAdapter = HostMetrics & {
 	matchesKey?(data: string, keyId: string): boolean;
 	/** Host normalizer for configured key ids (OMP 19 `canonicalKeyId`). */
 	canonicalKeyId?(keyId: string): string;
-	isDeleteKey?(keyId: string): boolean;
+	isDeleteKey?(keyId: string, raw: string): boolean;
 } & (
 	| { CustomEditor: abstract new (...args: never[]) => object; cursorMarker: string }
 	| { CustomEditor?: never; cursorMarker?: never }
@@ -2035,7 +2033,7 @@ function makeInputHandler(
 				: isRightArrow(data);
 		const isDeleteKey =
 			keyId !== undefined
-				? currentHost().isDeleteKey?.(keyId) === true
+				? currentHost().isDeleteKey?.(keyId, data) === true
 				: data === "\x7f" || data === "\x08" || data === "\x1b[3~";
 
 		// Kitty protocol sends press then release. Release is not a real edit.
@@ -2071,7 +2069,15 @@ function makeInputHandler(
 			editorTextBefore.length === 0
 		) {
 			if (state.setEditorText(state.suggestion, true) === false) {
-				clearSuggestion(state);
+				if (state.alternatives.length > 1) {
+					state.alternatives.splice(state.altIndex, 1);
+					state.inputGeneration += 1;
+					clearRearmTimer(state);
+					clearRearmCheckTimer(state);
+					applyAltIndex(state, state.altIndex % state.alternatives.length);
+				} else {
+					clearSuggestion(state);
+				}
 				state.abortInflight();
 				return { consume: true };
 			}
@@ -2466,6 +2472,7 @@ export interface HostCtx extends HostContextLike {
 	};
 	ui: {
 		notify(message: string, type?: "info" | "warning" | "error"): void;
+		theme?: { symbol?(key: string): string };
 		setStatus?: (key: string, text: string | undefined) => void;
 		setWidget(
 			key: string,
@@ -2477,7 +2484,7 @@ export interface HostCtx extends HostContextLike {
 		onTerminalInput(
 			handler: (data: string) => { consume?: boolean } | undefined,
 		): () => void;
-		/** Pi editor-owner getter (absent on OMP). */
+		/** Editor-owner getter on Pi and OMP 18.22.2. */
 		getEditorComponent?: () => unknown;
 		setEditorComponent?: (
 			factory?:
@@ -2808,8 +2815,6 @@ function nextPromptExtension(pi: ExtensionAPI): void {
 			(renderMode === "ghost" || renderMode === "both") &&
 			!effective.computeDisabled;
 		if (wantGhost && !editorInstalled) {
-			// OMP has no getEditorComponent(): `prior` stays undefined there, so a
-			// fallback restores the DEFAULT editor rather than a captured owner.
 			const prior = ctx.ui.getEditorComponent?.();
 			ref.priorEditorComponent = prior;
 			const fallbackToWidget = () => {
@@ -3364,12 +3369,24 @@ function nextPromptExtension(pi: ExtensionAPI): void {
 		const legacyMarker = /\[(?:Paste|Image|Video) #\d+(?:,[^\]\r\n]*)?\]/;
 		const ompComposer = host === "omp" && ctx.ui.composer?.addKeyHandler !== undefined;
 		if (ompComposer && blocksNumberedAttachmentReference(ctx, text)) return;
-		if (host === "omp" && !ompComposer && (legacyMarker.test(text) || legacyMarker.test(editorText))) {
-			ctx.ui.notify(
-				"next-prompt: enhance skipped: the draft holds a collapsed paste or attachment; expand or remove it first",
-				"info",
-			);
-			return;
+		if (host === "omp" && !ompComposer) {
+			const compactMarker = /(?:[📷🎬📄\uf03e\uf008\uf15c]|(?<![\w./-])(?:img|vid|txt)) #[1-9]\d*/u;
+			const glyphs = ["chip.image", "chip.video", "chip.paste"]
+				.map((key) => ctx.ui.theme?.symbol?.(key))
+				.filter((glyph): glyph is string => Boolean(glyph));
+			const numberedReferences = / #[1-9]\d*/g;
+			const hasAttachment = (draft: string) =>
+				legacyMarker.test(draft) || compactMarker.test(draft) ||
+				[...draft.matchAll(numberedReferences)].some(({ index }) =>
+					glyphs.some((glyph) => draft.slice(0, index).endsWith(glyph)),
+				);
+			if (hasAttachment(text) || hasAttachment(editorText)) {
+				ctx.ui.notify(
+					"next-prompt: enhance skipped: the draft holds a collapsed paste or attachment; expand or remove it first",
+					"info",
+				);
+				return;
+			}
 		}
 		let request = buildEnhanceRequest(
 			text,
@@ -3522,7 +3539,7 @@ function nextPromptExtension(pi: ExtensionAPI): void {
 				}
 			}
 		}
-		if (auto && editorMatches && (!rejected || step !== undefined)) {
+		if (auto && editorMatches) {
 			// Remember the pick so the next press cycles instead of re-classifying,
 			// even when this mode found nothing to change.
 			if (step === undefined) {

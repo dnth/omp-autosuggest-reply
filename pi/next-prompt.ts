@@ -1121,7 +1121,7 @@ function makeInputHandler(state, enhance, recordGlobalInput = true) {
     const isEscape = keyId !== undefined ? keyId === "escape" : data === "\x1B";
     const isPrevious = keyId !== undefined ? keyId === "left" || keyId === "alt+<" || keyId === "alt+," || keyId === "alt+shift+," || keyId === "alt+shift+<" : isLeftArrow(data);
     const isNext = keyId !== undefined ? keyId === "right" || keyId === "alt+>" || keyId === "alt+." || keyId === "alt+shift+." || keyId === "alt+shift+>" : isRightArrow(data);
-    const isDeleteKey = keyId !== undefined ? currentHost().isDeleteKey?.(keyId) === true : data === "\x7F" || data === "\b" || data === "\x1B[3~";
+    const isDeleteKey = keyId !== undefined ? currentHost().isDeleteKey?.(keyId, data) === true : data === "\x7F" || data === "\b" || data === "\x1B[3~";
     if (keyId === undefined && isKittyKeyRelease(data))
       return;
     if (enhance)
@@ -1146,7 +1146,15 @@ function makeInputHandler(state, enhance, recordGlobalInput = true) {
     const editorTextBefore = state.getEditorText();
     if (isAcceptKey && state.suggestion && state.isIdleGetter() && editorTextBefore.length === 0) {
       if (state.setEditorText(state.suggestion, true) === false) {
-        clearSuggestion(state);
+        if (state.alternatives.length > 1) {
+          state.alternatives.splice(state.altIndex, 1);
+          state.inputGeneration += 1;
+          clearRearmTimer(state);
+          clearRearmCheckTimer(state);
+          applyAltIndex(state, state.altIndex % state.alternatives.length);
+        } else {
+          clearSuggestion(state);
+        }
         state.abortInflight();
         return { consume: true };
       }
@@ -1851,9 +1859,15 @@ function nextPromptExtension(pi) {
     const ompComposer = host === "omp" && ctx.ui.composer?.addKeyHandler !== undefined;
     if (ompComposer && blocksNumberedAttachmentReference(ctx, text))
       return;
-    if (host === "omp" && !ompComposer && (legacyMarker.test(text) || legacyMarker.test(editorText))) {
-      ctx.ui.notify("next-prompt: enhance skipped: the draft holds a collapsed paste or attachment; expand or remove it first", "info");
-      return;
+    if (host === "omp" && !ompComposer) {
+      const compactMarker = /(?:[\uD83D\uDCF7\uD83C\uDFAC\uD83D\uDCC4\uf03e\uf008\uf15c]|(?<![\w./-])(?:img|vid|txt)) #[1-9]\d*/u;
+      const glyphs = ["chip.image", "chip.video", "chip.paste"].map((key) => ctx.ui.theme?.symbol?.(key)).filter((glyph) => Boolean(glyph));
+      const numberedReferences = / #[1-9]\d*/g;
+      const hasAttachment = (draft) => legacyMarker.test(draft) || compactMarker.test(draft) || [...draft.matchAll(numberedReferences)].some(({ index }) => glyphs.some((glyph) => draft.slice(0, index).endsWith(glyph)));
+      if (hasAttachment(text) || hasAttachment(editorText)) {
+        ctx.ui.notify("next-prompt: enhance skipped: the draft holds a collapsed paste or attachment; expand or remove it first", "info");
+        return;
+      }
     }
     let request = buildEnhanceRequest(text, config.enhanceSystemPrompt, step?.mode);
     if (request.explicit && request.body.trim().length === 0) {
@@ -1964,7 +1978,7 @@ function nextPromptExtension(pi) {
         }
       }
     }
-    if (auto && editorMatches && (!rejected || step !== undefined)) {
+    if (auto && editorMatches) {
       if (step === undefined) {
         rt.order = enhanceCycleFrom(mode);
         rt.results = {};

@@ -55,9 +55,9 @@ the same `pi_profile` when restarting Pi for a lifecycle check.
 - [ ] `/autosuggest-reply off` immediately clears suggestion UI and the badge,
   aborts in-flight suggestion/enhancement work, restores the prior/default
   editor, and prevents later model calls; `status` reports OFF.
-- [ ] After overriding the live state, run `/reload` and `/new`: each new
-  session resets to the configured `enabled` default rather than retaining the
-  previous session's toggle.
+- [ ] After overriding the live state, run `/new` on each host. Also run
+  `/reload` on Pi and restart OMP with the same candidate profile. Verify
+  each new session takes its configured `enabled` default.
 - [ ] `/autosuggest-reply configure` opens the existing settings walkthrough,
   including the new-session default, saves successfully, and reloads the host.
 
@@ -113,18 +113,19 @@ the other extension owns the input editor before running `/autosuggest-reply on`
   ghost installed; the cursor block stays on the correct grapheme.
 - [ ] History browsing (up/down), undo, kill-ring, and paste behave normally
   with the ghost editor installed.
-- [ ] Run a turn in the candidate session so it can be resumed. Then exercise
+- [ ] **Pi.** Run a turn in the candidate session so it can be resumed. Then exercise
   `/reload`, `/new`, `/resume`, `/fork`, and `/clone` with the same profile.
-  Acceptance and rendering continue without duplicate listeners or double-installed editors
-  (no double ghost/widgets, no doubled accept key).
+  Confirm acceptance and rendering work without duplicate listeners or editors.
+- [ ] **OMP 18.** Save a turn, then test `/new`, `/resume`, and `/fork`.
+  Restart with the same candidate profile and verify fresh initialization.
+  Confirm acceptance and rendering work without duplicate listeners or editors.
 - [ ] **Pi.** Start with another custom editor installed. Next-prompt warns
   about the existing editor and tries ghost mode. If ghost rendering fails
   while next-prompt owns the editor, it restores the prior editor and shows
   suggestions in the widget.
-- [ ] **OMP 18.** Start with another custom editor installed. Next-prompt
-  cannot detect the existing editor, so it tries ghost mode without a
-  coexistence warning. If ghost rendering fails, it restores the default
-  editor and shows suggestions in the widget.
+- [ ] **OMP 18.22.2.** Start with another custom editor installed. Next-prompt
+  warns about the existing editor and tries ghost mode. If ghost rendering
+  fails, it restores the default editor and shows suggestions in the widget.
 
 ### Model / lifecycle error paths
 
@@ -188,8 +189,9 @@ enable each interactive session with `/autosuggest-reply on`.
   consumed so the prompt is not sent; left/right or Alt+< / Alt+> wrap this
   turn's batch; any other key dismisses and passes through; delete-to-empty
   re-arms the cached suggestion without a second model call.
-- [ ] Input submit, new agent start, session reload, and shutdown prevent any
-  stale widget output from an in-flight request.
+- [ ] Input submit, new agent start, session changes, and shutdown prevent any
+  stale widget output from an in-flight request. Restart with the same
+  candidate profile to check fresh OMP initialization.
 - [ ] Headless / print / RPC modes create no completion request.
 - [ ] With `allowCrossProvider: true`, cross-destination suggestions and prompt
   enhancement use the configured model without a dialog; with `false`, they

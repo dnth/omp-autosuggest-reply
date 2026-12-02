@@ -133,7 +133,7 @@ const { canonicalKeyId }: { canonicalKeyId(keyId: string): string } =
 	await import(omp19KeyIdSpecifier);
 const omp19KeymapSpecifier = "omp19-test-tui/term/keymap";
 const omp19Keymap: {
-	setWidgetKeymap(overrides?: { "editor.deleteCharBackward": readonly string[] }): void;
+	setWidgetKeymap(overrides?: Partial<Record<"editor.deleteCharBackward" | "editor.deleteCharForward", readonly string[]>>): void;
 	widgetKeyBound(id: string, action: "editor.deleteCharBackward"): boolean;
 	widgetActionOf<A extends string>(id: string, actions: readonly A[]): A | undefined;
 } = await import(omp19KeymapSpecifier);
@@ -5620,6 +5620,19 @@ describe("enhance key handling (onTerminalInput)", () => {
 		expect(fake.editorText).toBe("Explain the literal image marker.");
 	});
 
+	test.each(["📷 #1", "🎬 #2", "📄 #3", "img #4", "vid #5", "txt #6"])(
+		"EN18-chip: legacy OMP keeps compact attachment %s",
+		async (chip) => {
+			const { fake } = await setupOmp({});
+			const draft = `Describe ${chip}.`;
+			fake.setEditorText(draft);
+			expect(fake.inputHandler!(ENHANCE_KEY)).toEqual({ consume: true });
+			await sleep(0);
+			expect(fake.calls.ompComplete).toHaveLength(0);
+			expect(fake.editorText).toBe(draft);
+		},
+	);
+
 	test("EN19-omp: the legacy editor enhances ordinary numbered references", async () => {
 		const { fake } = await setupOmp({
 			completeSimpleResult: textReply("Review the second configuration file."),
@@ -6665,6 +6678,45 @@ describe("OMP 19 composer input surface", () => {
 		expect(fake.calls.notifies.at(-1)?.[0]).toContain("numbered reference that may be an attachment");
 	});
 
+	test("C8f: a refused first rewrite keeps automatic cycling available", async () => {
+		const { fake } = await setupOmp({
+			composerOnly: true,
+			completeSimpleResults: [
+				textReply("enhance"),
+				textReply("Review 📄 #1."),
+				textReply("Explain the parser and its inputs."),
+			],
+		});
+		fake.setEditorText("explain parser");
+		expect(fake.deliverKey("ctrl+up", ENHANCE_KEY)).toBe(true);
+		await sleep(0);
+		expect(fake.editorText).toBe("explain parser");
+		expect(fake.calls.ompComplete).toHaveLength(2);
+		expect(fake.deliverKey("ctrl+up", ENHANCE_KEY)).toBe(true);
+		await sleep(0);
+		expect(fake.editorText).toBe("Explain the parser and its inputs.");
+		expect(fake.calls.ompComplete).toHaveLength(3);
+	});
+
+	test("C8g: refusing a suggestion leaves the other candidates available", async () => {
+		const { fake } = await setupOmp({
+			branch: [assistantEntry("Pick an option.")],
+			composerOnly: true,
+			completeSimpleResult: textReply("Explain the parser.\nReview 📄 #1.\nShow an example."),
+		});
+		await fake.handlers.get("agent_end")!({}, fake.ctx);
+		expect(fake.deliverKey("right", "\x1b[C")).toBe(true);
+		expect(fake.widgetContent?.[0]).toContain("Review 📄 #1.");
+		expect(fake.deliverKey("enter", "\r")).toBe(true);
+		expect(fake.editorText).toBe("");
+		expect(fake.widgetContent?.[0]).toContain("Show an example.");
+		expect(fake.deliverKey("right", "\x1b[C")).toBe(true);
+		expect(fake.widgetContent?.[0]).toContain("Explain the parser.");
+		expect(fake.deliverKey("enter", "\r")).toBe(true);
+		expect(fake.editorText).toBe("Explain the parser.");
+		expect(fake.calls.ompComplete).toHaveLength(1);
+	});
+
 	test.each([
 		["legacy Escape", "\x1b"],
 		["encoded Escape press", "\x1b[27;1:1u"],
@@ -6838,6 +6890,34 @@ describe("OMP 19 composer input surface", () => {
 		} finally {
 			omp19Keymap.setWidgetKeymap();
 			createNextPromptExtension(piTestAdapter);
+		}
+	});
+
+	test.each([
+		["ctrl+b", "\x02"],
+		["ctrl+shift+b", "\x1b[98;6u"],
+	] as const)("C11c: field motion wins over an overlapping delete binding for %s", async (key, raw) => {
+		try {
+			vi.useFakeTimers();
+			omp19Keymap.setWidgetKeymap({ "editor.deleteCharForward": [key] });
+			const { fake } = await setupOmp({
+				branch: [assistantEntry("Pick an option.")],
+				composerOnly: true,
+				completeSimpleResult: textReply("A"),
+			});
+			await fake.handlers.get("agent_end")!({}, fake.ctx);
+			expect(fake.deliverKey("enter", "\r")).toBe(true);
+			expect(fake.deliverKey("backspace", "\x7f")).toBe(false);
+			fake.setEditorText("");
+			expect(fake.deliverKey(key, raw)).toBe(false);
+			vi.advanceTimersByTime(2500);
+			expect(fake.widgetContent).toBeUndefined();
+			await fake.handlers.get("agent_end")!({}, fake.ctx);
+			expect(fake.widgetContent?.[0]).toContain("A");
+			expect(fake.deliverKey(key, raw, "repeat")).toBe(false);
+			expect(fake.widgetContent).toBeUndefined();
+		} finally {
+			omp19Keymap.setWidgetKeymap();
 		}
 	});
 });

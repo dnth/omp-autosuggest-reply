@@ -130,3 +130,12 @@ jobs:
           if [ "$errors" -ne 0 ]; then
             echo "omp plugin doctor reported $errors error(s)"; exit 1
           fi
+
+      - name: Load the extracted legacy entry on OMP 17.2.12
+        shell: bash
+        run: |
+          printf '%s\n' '{"id":"next-prompt-load","type":"get_available_commands"}' |
+            OMP_PROFILE=next-prompt-ci OPENAI_API_KEY=offline-load-check timeout 30s \
+              bun ./node_modules/@oh-my-pi/pi-coding-agent/dist/cli.js --model openai/gpt-4o \
+              --mode rpc --no-session --no-extensions --extension /tmp/np-extracted/package/omp18/next-prompt.ts |
+            jq -es 'any(.[]; .id == "next-prompt-load" and .success and any(.data.commands[]; .name == "autosuggest-reply" and .source == "extension"))'

@@ -37,11 +37,10 @@ those needs; a `NONE` result renders nothing. Three render modes:
 
 > **OMP editor-coexistence note:** `ghost`/`both` work on OMP 18 and Pi. OMP 19
 > removed the custom-editor API, so there they fall back to `widget` (governed by
-> the per-session default, with a one-time warning). On OMP 18 there is no public
-> editor-owner getter, so next-prompt cannot detect another custom-editor
-> extension that installed first in the same session — the last installer wins
-> there (Pi captures and can restore the prior owner). If ghost rendering
-> fails on OMP 18, next-prompt restores the default editor and uses the widget.
+> the per-session default, with a one-time warning). Pi and OMP 18.22.2 warn if
+> another custom editor is already installed. If ghost rendering fails, Pi
+> restores the captured prior editor while it still owns the input. OMP 18
+> restores the default editor. Both fall back to the widget.
 
 Accept with **Enter** (default; configurable) to fill the input box — the first
 press does not send. While a suggestion is showing and the editor is empty,
@@ -133,7 +132,8 @@ alone keeps it. The next press after a change classifies the edited draft.
 - The key works on a draft even while the agent is running. Submitting, a new
   turn, or agent start aborts in-flight enhancement.
 - On OMP, expand or remove attachments before pressing the key. The enhancer
-  skips drafts with attachment markers and shows a notice. OMP 19 exposes
+  skips drafts with attachment markers or compact attachment chips and shows
+  a notice. OMP 19 exposes
   attachment chips as draft text, so a numbered reference such as ` #12` may
   also block enhancement.
 - Disable with `"enhanceEnabled": false`.
@@ -400,15 +400,13 @@ always come from the running host (see the per-host entries in `src/`,
 a render-only `GhostEditor` via `setEditorComponent` — never re-installed on
 settle. OMP 19 has no `setEditorComponent`, so those modes start as `widget`
 there. `/autosuggest-reply off` removes the listener/editor immediately.
-If another extension owns
-the editor on Pi, the ghost is **still attempted** (with a warning); only if the
-ghost install or its render pass actually fails does the extension restore the
-prior owner and fall back to widget mode. On OMP there is no editor-owner getter,
-so a failed ghost restores the **default** editor instead; OMP also has no
-host-side extension-editor teardown, so next-prompt resets its editor to default
-at the next `session_start`. The host clears extension listeners when the UI is
-reset; each fresh `session_start` (reload/new/resume/fork) resets the live toggle
-to the configured default, then installs at most one listener and editor.
+Pi and OMP 18.22.2 warn when another extension owns the editor and still try
+ghost mode. If ghost installation or rendering fails, Pi restores the captured
+prior editor while it still owns the input, and OMP 18 restores the default
+editor. OMP 18 also resets its editor to default at the next `session_start`.
+Each fresh `session_start` resets the live toggle to the configured default,
+then installs at most one listener and editor. For fresh extension
+initialization, use `/reload` on Pi or restart OMP with the same candidate profile.
 2. On completion:
    - **Pi:** `agent_settled` (its fully-settled contract) — if the editor is
      empty, the controller calls
@@ -504,17 +502,17 @@ listed in [Install](#install). OMP-specific behavior:
   their own key matcher over the raw `onTerminalInput` listener.
 - Rendering: OMP 18 supports `widget`, `ghost`, and `both`. OMP 19 has no
   custom-editor hook, so `ghost` and `both` fall back to the widget below the
-  input (one warning per session); `widget` is unchanged. On OMP 18, because
-  there is no editor-owner getter, a ghost failure restores the default editor
-  (Pi restores the captured prior owner) and another custom-editor extension
-  installed first in the same session is not detected.
+  input (one warning per session); `widget` is unchanged. OMP 18.22.2 exposes
+  the editor-owner getter, and a ghost failure on OMP 18 restores the default
+  editor.
 - Trust: OMP has no project-trust API; project config follows the loader default
   and global privacy floors remain enforced.
 
 CI adds an OMP job that typechecks against the pinned `@oh-my-pi/*` 17.2.12
 surface (`bun run typecheck:omp`), runs the full unit suite, packs/inspects the
-extension artifact, and validates plugin discovery + `omp plugin doctor` in an
-isolated profile.
+extension artifact, and checks plugin discovery with `omp plugin doctor` in an
+isolated profile. It also loads the extracted entry and checks that the
+extension registers `/autosuggest-reply`.
 
 ## Manual TUI smoke tests
 
