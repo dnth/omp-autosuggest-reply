@@ -85,10 +85,10 @@ import type {
 // ---------------------------------------------------------------------------
 // Host adapter
 // ---------------------------------------------------------------------------
-// Each host entry (Pi, OMP 18, OMP 19) imports that host's own key matcher,
-// width functions, config locations, and editor base, and hands them in here.
-// This module never imports a host package at runtime, so no host key or width
-// semantics are copied into it.
+// Each entry supplies its host's input and width helpers, config locations,
+// and editor base where supported. The controller uses them directly to
+// preserve the host's key and display semantics. OMP's completion transport
+// is loaded separately on demand.
 
 /** Display-width functions the suggestion cap and ghost overlay use. */
 export interface HostMetrics {

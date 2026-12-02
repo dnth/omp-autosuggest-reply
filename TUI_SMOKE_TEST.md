@@ -3,11 +3,9 @@
 Terminal-rendering and live-interaction behavior cannot be fully verified in
 unit tests (the automated suite covers the editor/rendering contracts via real
 pi-tui `Editor`/`CustomEditor` integration tests, but not a live terminal).
-Before any release, run every check below in a real pi session (0.84.0+) AND
-real OMP sessions on **18.22.x and 19.3.0** (the supported OMP range), ideally
-on **at least two terminal emulators** per host, and record the result. Checks
-that install a custom editor apply to Pi and OMP 18; OMP 19 has no custom-editor
-API (see its section).
+Before any release, run every applicable check below in real sessions on Pi
+and both [supported OMP versions](README.md#compatibility), ideally on **at least
+two terminal emulators** per host, and record the results.
 
 **Status legend:** `[ ]` not run · `[x]` passed · `[!]` failed (blocker: fix
 before release, note the failure)
@@ -19,7 +17,7 @@ case passes.**
 The extension is off by default. Run the opt-in checks first; for every later
 interactive case, turn the current session on with `/autosuggest-reply on` (or
 deliberately set `"enabled": true`). Command usage is owned by the
-[README](./README.md#command-autosuggest-reply-onoffstatusconfigure).
+[README](./README.md#command-autosuggest-reply-onoffsuggeststatusconfigure).
 
 ## Candidate setup
 
@@ -42,13 +40,13 @@ the same `pi_profile` when restarting Pi for a lifecycle check.
 - [ ] For the separate headless load check, add `--no-session -p "Reply OK"` to
   each launch command and confirm startup reports no extension-load error.
 
-## Opt-in and live session control (both hosts)
+## Opt-in and live session control
 
 - [ ] With no `enabled` config, start a session and let a turn settle: no
   suggestion model call, input listener, custom editor, or status badge appears.
 - [ ] `/autosuggest-reply status` reports this session OFF and the configured
-  default off; command argument completion offers `on`, `off`, `status`, and
-  `configure`.
+  default off. Command argument completion offers `on`, `off`, `suggest`,
+  `status`, and `configure`.
 - [ ] `/autosuggest-reply on` immediately enables suggestions plus prompt
   enhancement without a reload; `status` reports ON, and a status badge appears
   when the host supports extension status entries.
@@ -176,20 +174,21 @@ enable each interactive session with `/autosuggest-reply on`.
   **final** `agent_end` (editor empty, agent idle).
 - [ ] Tool-loop / automatic-retry continuation shows **no** intermediate
   suggestion (only the terminal completion does).
-- [ ] (OMP 18 / Pi) `renderMode: "ghost"` and `renderMode: "both"` render inline
+- [ ] (OMP 18) `renderMode: "ghost"` and `renderMode: "both"` render inline
   ghost text in the input box after the caret (empty editor), with a usable
   widget in `both`; accept fills the editor exactly once; delete-to-empty
   re-arms the last suggestion after `rearmDelayMs` without a second model call;
-  ghost render failure falls back to the widget. OMP 18 restores the default
-  editor. Pi restores the captured prior editor if next-prompt still owns
-  the editor.
+  ghost render failure falls back to the widget and restores the default
+  editor.
 - [ ] (OMP 19) With `renderMode: "ghost"` or `"both"`, the session warns once and
   renders the widget below the input; no editor is replaced. With `"widget"` the
   warning does not appear.
-- [ ] Widget accept (Enter) fills the editor exactly once and the raw key is
-  consumed so the prompt is not sent; left/right or Alt+< / Alt+> wrap this
-  turn's batch; any other key dismisses and passes through; delete-to-empty
-  re-arms the cached suggestion without a second model call.
+- [ ] Widget accept (Enter) fills the editor exactly once. The prompt is sent
+  only on a second Enter. Left/right or Alt+< / Alt+> wrap this turn's batch.
+  Typing a character dismisses the suggestion and inserts the character.
+  After acceptance, Backspace to empty re-arms the cached suggestion without
+  a second model call. See the [OMP 19 input limitations](README.md#omp-19-input-limitations)
+  for host-handled edits.
 - [ ] Input submit, new agent start, session changes, and shutdown prevent any
   stale widget output from an in-flight request. Restart with the same
   candidate profile to check fresh OMP initialization.
