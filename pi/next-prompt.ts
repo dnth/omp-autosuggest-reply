@@ -1391,8 +1391,15 @@ function nextPromptExtension(pi) {
       isIdleGetter: () => ctx.isIdle(),
       getEditorText: () => ctx.ui.getEditorText(),
       setEditorText: (text, modelGenerated) => {
-        if (modelGenerated && host === "omp" && composerKeyHandler && blocksNumberedAttachmentReference(ctx, text))
-          return false;
+        if (modelGenerated && host === "omp") {
+          if (composerKeyHandler && blocksNumberedAttachmentReference(ctx, text))
+            return false;
+          const probeAttachments = currentHost().hasEditorAttachments;
+          if (!composerKeyHandler && probeAttachments && / #\d+/.test(text) && probeAttachments(ctx.ui, text) !== false) {
+            ctx.ui.notify("next-prompt: generated text skipped because it may restore a deleted attachment", "info");
+            return false;
+          }
+        }
         pendingPaste = undefined;
         ctx.ui.setEditorText(text);
       },
@@ -1426,14 +1433,10 @@ function nextPromptExtension(pi) {
       else if (kind === "enhanced" || kind === "unchanged" || kind === "refused") {
         const order = enhanceRuntime.order;
         const hasNext = order && nextAutoCycleIndex(enhanceRuntime, (enhanceRuntime.cursor ?? -1) + 1) < order.length;
-        if (kind !== "enhanced") {
-          const nextHint = hasNext ? `  (${key} next mode)` : "";
-          const outcome = kind === "refused" ? "rewrite refused" : "nothing to change";
-          line = `${ACCENT}\u2191 ${mode}: ${outcome}${RESET}${DIM}${nextHint}${RESET}`;
-        } else {
-          const action = order ? `auto \xB7 ${key} ${hasNext ? "next mode" : "to restore original"}` : key;
-          line = `${ACCENT}\u2191 ${verb[1]}${RESET}${DIM}  (${action} \xB7 Esc to revert)${RESET}`;
-        }
+        const canRevert = kind === "enhanced" || enhanceRuntime.showing === "enhanced" && state.getEditorText() === enhanceRuntime.enhanced;
+        const action = canRevert ? `${order ? `auto \xB7 ${key} ${hasNext ? "next mode" : "to restore original"}` : key} \xB7 Esc to revert` : hasNext ? `${key} next mode` : "";
+        const outcome = kind === "enhanced" ? verb[1] : `${mode}: ${kind === "refused" ? "rewrite refused" : "nothing to change"}`;
+        line = `${ACCENT}\u2191 ${outcome}${RESET}${DIM}${action ? `  (${action})` : ""}${RESET}`;
       } else
         line = `${ACCENT}\u2191 original${RESET}${DIM}  (${key} to ${enhanceRuntime.order ? "cycle modes again" : verb[2]})${RESET}`;
       publishWidget([line]);

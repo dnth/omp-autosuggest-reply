@@ -106,7 +106,7 @@ export type HostAdapter = HostMetrics & {
 	/** Host normalizer for configured key ids (OMP 19 `canonicalKeyId`). */
 	canonicalKeyId?(keyId: string): string;
 	isDeleteKey?(keyId: string, raw: string): boolean;
-	hasEditorAttachments?(ui: HostCtx["ui"]): boolean | undefined;
+	hasEditorAttachments?(ui: HostCtx["ui"], incomingText?: string): boolean | undefined;
 } & (
 	| { CustomEditor: abstract new (...args: never[]) => object; cursorMarker: string }
 	| { CustomEditor?: never; cursorMarker?: never }
@@ -2739,8 +2739,15 @@ function nextPromptExtension(pi: ExtensionAPI): void {
 			isIdleGetter: () => ctx.isIdle(),
 			getEditorText: () => ctx.ui.getEditorText(),
 			setEditorText: (text, modelGenerated) => {
-				if (modelGenerated && host === "omp" && composerKeyHandler &&
-					blocksNumberedAttachmentReference(ctx, text)) return false;
+				if (modelGenerated && host === "omp") {
+					if (composerKeyHandler && blocksNumberedAttachmentReference(ctx, text)) return false;
+					const probeAttachments = currentHost().hasEditorAttachments;
+					if (!composerKeyHandler && probeAttachments && / #\d+/.test(text) &&
+						probeAttachments(ctx.ui, text) !== false) {
+						ctx.ui.notify("next-prompt: generated text skipped because it may restore a deleted attachment", "info");
+						return false;
+					}
+				}
 				pendingPaste = undefined;
 				ctx.ui.setEditorText(text);
 			},
@@ -2783,16 +2790,15 @@ function nextPromptExtension(pi: ExtensionAPI): void {
 						enhanceRuntime,
 						(enhanceRuntime.cursor ?? -1) + 1,
 					) < order.length;
-				if (kind !== "enhanced") {
-					const nextHint = hasNext ? `  (${key} next mode)` : "";
-					const outcome = kind === "refused" ? "rewrite refused" : "nothing to change";
-					line = `${ACCENT}↑ ${mode}: ${outcome}${RESET}${DIM}${nextHint}${RESET}`;
-				} else {
-					const action = order
-						? `auto · ${key} ${hasNext ? "next mode" : "to restore original"}`
-						: key;
-					line = `${ACCENT}↑ ${verb[1]}${RESET}${DIM}  (${action} · Esc to revert)${RESET}`;
-				}
+				const canRevert = kind === "enhanced" || (
+					enhanceRuntime.showing === "enhanced" && state.getEditorText() === enhanceRuntime.enhanced
+				);
+				const action = canRevert
+					? `${order ? `auto · ${key} ${hasNext ? "next mode" : "to restore original"}` : key} · Esc to revert`
+					: hasNext ? `${key} next mode` : "";
+				const outcome = kind === "enhanced" ? verb[1]
+					: `${mode}: ${kind === "refused" ? "rewrite refused" : "nothing to change"}`;
+				line = `${ACCENT}↑ ${outcome}${RESET}${DIM}${action ? `  (${action})` : ""}${RESET}`;
 			} else
 				line = `${ACCENT}↑ original${RESET}${DIM}  (${key} to ${enhanceRuntime.order ? "cycle modes again" : verb[2]})${RESET}`;
 			publishWidget([line]);

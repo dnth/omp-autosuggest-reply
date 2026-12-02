@@ -32,7 +32,7 @@ const adapter: HostAdapter = {
 	visibleWidth,
 	truncateToWidth: (text, maxWidth) => truncateToWidth(text, maxWidth, ""),
 	CustomEditor,
-	hasEditorAttachments(ui) {
+	hasEditorAttachments(ui, incomingText) {
 		const widgetUI = ui as unknown as {
 			setWidget(
 				key: string,
@@ -50,8 +50,21 @@ const adapter: HostAdapter = {
 						.ownsOverlayFocusTarget?.(editor) === true,
 				);
 				if (!overlayOwnsFocus) {
-					const chips = (editor as CustomEditor & { composerChips?(): readonly unknown[] }).composerChips?.();
-					if (chips !== undefined) hasAttachments = chips.length > 0;
+					const composer = editor as CustomEditor & {
+						composerChips?(): readonly unknown[];
+						readonly atoms?: ReadonlyMap<string, string>;
+						pendingImages?: readonly unknown[];
+					};
+					if (incomingText === undefined) {
+						const chips = composer.composerChips?.();
+						if (chips !== undefined) hasAttachments = chips.length > 0;
+					} else if (composer.atoms !== undefined) {
+						const imageCount = composer.pendingImages?.length ?? 0;
+						hasAttachments = /\[Paste #[1-9]\d*(?:, (?:\+\d+ lines|\d+ chars))?\]/.test(incomingText) ||
+							[...incomingText.matchAll(/\[(?:Image|Video) #([1-9]\d*)(?:,[^\]\n]*)?\]/g)]
+								.some((match) => Number(match[1]) <= imageCount) ||
+							[...composer.atoms.keys()].some((label) => incomingText.includes(label));
+					}
 				}
 			}
 			return { render: () => [], invalidate: () => {} };

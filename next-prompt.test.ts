@@ -5658,6 +5658,7 @@ describe("enhance key handling (onTerminalInput)", () => {
 		const makeEditor = () => Object.assign(Object.create(CustomEditor.prototype), {
 			getText: () => draft,
 			composerChips: () => [],
+			atoms: new Map(),
 		}) as CustomEditor;
 		const composer = makeEditor();
 		const overlayEditor = makeEditor();
@@ -5694,6 +5695,52 @@ describe("enhance key handling (onTerminalInput)", () => {
 		fake.inputHandler!(ENHANCE_KEY);
 		await sleep(0);
 		expect(fake.calls.ompComplete).toHaveLength(1);
+		expect(fake.editorText).toBe("Fix the regression in PR #123.");
+	});
+
+	test("EN21-omp: generated text cannot revive OMP 18 draft attachments", async () => {
+		const entry = "./omp18/next-prompt.ts";
+		const { default: install }: { default: typeof import("./src/entry-pi.ts").default } =
+			await import(entry);
+		const editor = Object.assign(Object.create(CustomEditor.prototype), {
+			getText: (): string => fake.editorText,
+			composerChips: () => [],
+			atoms: new Map([["PASTE #1", "Removed private text"]]),
+			pendingImages: [{}],
+		});
+		const fake = makeOmpFake({
+			widgetTui: { getFocused: () => editor, overlayStack: [] },
+			branch: [assistantEntry("Pick an option.")],
+			completeSimpleResults: [
+				textReply("Review PASTE #1.\nReview PR #123."),
+				textReply("Review PASTE #10."),
+				textReply("Inspect [Image #1]."),
+				textReply("Verify [Paste #2, +18 lines]."),
+				textReply("Fix the regression in PR #123."),
+			],
+		});
+		install(fake.pi);
+		ensureTestEnabled();
+		await fake.handlers.get("session_start")!({}, fake.ctx);
+		await fake.handlers.get("agent_end")!({}, fake.ctx);
+		expect(fake.widgetContent?.[0]).toContain("Review PASTE #1.");
+		fake.inputHandler!("\r");
+		expect(fake.editorText).toBe("");
+		expect(fake.widgetContent?.[0]).toContain("Review PR #123.");
+		fake.inputHandler!("\r");
+		expect(fake.editorText).toBe("Review PR #123.");
+
+		const draft = "/enhance fix the regression";
+		fake.setEditorText(draft);
+		for (const count of [2, 3, 4]) {
+			fake.inputHandler!(ENHANCE_KEY);
+			await sleep(0);
+			expect(fake.calls.ompComplete).toHaveLength(count);
+			expect(fake.editorText).toBe(draft);
+		}
+		fake.inputHandler!(ENHANCE_KEY);
+		await sleep(0);
+		expect(fake.calls.ompComplete).toHaveLength(5);
 		expect(fake.editorText).toBe("Fix the regression in PR #123.");
 	});
 });
@@ -6777,6 +6824,39 @@ describe("OMP 19 composer input surface", () => {
 		expect(fake.deliverKey("enter", "\r")).toBe(true);
 		expect(fake.editorText).toBe("Explain the parser.");
 		expect(fake.calls.ompComplete).toHaveLength(1);
+	});
+
+	test.each([
+		["escape", "\x1b"],
+		["ctrl+up", ENHANCE_KEY],
+	])("C8h: a refused final mode still offers restoration with %s", async (key, raw) => {
+		const original = "fix parser";
+		const enhanced = "Fix the parser regression.";
+		const { fake } = await setupOmp({
+			composerOnly: true,
+			completeSimpleResults: [
+				textReply("enhance"),
+				textReply(enhanced),
+				textReply("Review 📄 #1."),
+				textReply("Inspect 📷 #2."),
+			],
+		});
+		fake.setEditorText(original);
+		fake.deliverKey("ctrl+up", ENHANCE_KEY);
+		await sleep(0);
+		fake.deliverKey("ctrl+up", ENHANCE_KEY);
+		await sleep(0);
+		expect(fake.widgetContent?.[0]).toContain("next mode");
+		expect(fake.widgetContent?.[0]).toContain("Esc to revert");
+		fake.deliverKey("ctrl+up", ENHANCE_KEY);
+		await sleep(0);
+		expect(fake.editorText).toBe(enhanced);
+		expect(fake.widgetContent?.[0]).toContain("↑ sharpen: rewrite refused");
+		expect(fake.widgetContent?.[0]).toContain("to restore original");
+		expect(fake.widgetContent?.[0]).toContain("Esc to revert");
+		expect(fake.deliverKey(key, raw)).toBe(true);
+		expect(fake.editorText).toBe(original);
+		expect(fake.calls.ompComplete).toHaveLength(4);
 	});
 
 	test.each([
