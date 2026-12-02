@@ -109,9 +109,14 @@ Run each sequence in `widget`, `ghost`, and `both`:
 - [ ] Run `/reload`, `/new`, `/resume`, `/fork`, and `/clone`; acceptance and
   rendering continue without duplicate listeners or double-installed editors
   (no double ghost/widgets, no doubled accept key).
-- [ ] Run alongside another custom-editor extension: next-prompt warns, still
-  tries ghost mode, and only falls back to widget mode if ghost rendering
-  actually fails (prior owner restored, suggestion still appears below the box).
+- [ ] **Pi.** Start with another custom editor installed. Next-prompt warns
+  about the existing editor and tries ghost mode. If ghost rendering fails
+  while next-prompt owns the editor, it restores the prior editor and shows
+  suggestions in the widget.
+- [ ] **OMP 18.** Start with another custom editor installed. Next-prompt
+  cannot detect the existing editor, so it tries ghost mode without a
+  coexistence warning. If ghost rendering fails, it restores the default
+  editor and shows suggestions in the widget.
 
 ### Model / lifecycle error paths
 

@@ -40,8 +40,8 @@ those needs; a `NONE` result renders nothing. Three render modes:
 > the per-session default, with a one-time warning). On OMP 18 there is no public
 > editor-owner getter, so next-prompt cannot detect another custom-editor
 > extension that installed first in the same session — the last installer wins
-> there (Pi captures and can restore the prior owner). If ghost rendering ever
-> fails, the default editor is restored and the mode falls back to widget.
+> there (Pi captures and can restore the prior owner). If ghost rendering
+> fails on OMP 18, next-prompt restores the default editor and uses the widget.
 
 Accept with **Enter** (default; configurable) to fill the input box — the first
 press does not send. While a suggestion is showing and the editor is empty,
@@ -469,14 +469,12 @@ bun run verify:pi-bundle && bun run verify:package
 
 Each host entry imports only packages that host provides. The Pi entry uses
 `@earendil-works/pi-coding-agent`, `@earendil-works/pi-tui`, and
-`@earendil-works/pi-ai`; OMP entries use the legacy `@earendil-works/pi-*`
-barrel plus the host `@oh-my-pi/pi-tui` (18) or its own host exports (19).
-List the pi packages in `peerDependencies` with `"*"` (do not bundle) — the
-keys, width helpers, and cursor marker always come from the running host,
-never from code copied into this repo. The pinned `@oh-my-pi/*` packages are
-**dev-only** test dependencies for the OMP typechecks — they never appear in
-`peerDependencies` or runtime imports; on OMP the legacy imports are remapped
-to the host's bundled packages at load time.
+`@earendil-works/pi-ai`. OMP remaps legacy `@earendil-works/pi-*` imports to its
+bundled packages at load time. OMP 18 imports the host's `@oh-my-pi/pi-tui`
+barrel, and OMP 19 imports the host's `@oh-my-pi/pi-tui/text/width` subpath.
+The pinned `@oh-my-pi/*` packages in `devDependencies` support legacy
+typechecking and tests. The `@earendil-works/pi-*` peer dependencies use
+`"*"`. Keys, width helpers, and cursor markers come from the running host.
 
 Edit `src/core.ts` or a host entry in `src/entry-*.ts` / `omp18/` / root, run
 `bun run build:pi`, and restart the host (pi or OMP) to pick up changes.

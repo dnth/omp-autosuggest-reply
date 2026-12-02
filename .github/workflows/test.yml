@@ -78,11 +78,10 @@ jobs:
         run: bun test
 
   # Legacy OMP entry compatibility: typecheck against the pinned
-  # OMP 17.2.12 API surface (@oh-my-pi/* dev-only test deps, never in
-  # peerDependencies or runtime imports), pass the full unit suite including
-  # the OMP-shaped controller fixtures, and be loadable by an isolated OMP
-  # profile with a clean `omp plugin doctor`. The `omp` binary comes from the
-  # pinned @oh-my-pi/pi-coding-agent dev dependency.
+  # OMP 17.2.12 API surface from the dev dependencies. The runtime TUI imports
+  # resolve to the running OMP host's modules. This job also runs the unit suite
+  # and checks the package in an isolated profile with `omp plugin doctor`.
+  # The `omp` binary comes from the pinned @oh-my-pi/pi-coding-agent dependency.
   omp-compat:
     name: OMP 17.2.12 legacy entry
     runs-on: ubuntu-latest
