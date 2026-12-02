@@ -1560,7 +1560,7 @@ describe("overlayGhost", () => {
 		expect(cursorLine).toContain("\x1b[2m");
 		expect(cursorLine).toContain("\x1b[22m");
 		// P2-4: assert the rendered line never exceeds the requested width.
-		expect(visibleWidth(cursorLine)).toBeLessThanOrEqual(WIDTH);
+		expect(visibleWidth(cursorLine.replace(CURSOR_MARKER, ""))).toBeLessThanOrEqual(WIDTH);
 	});
 	test("T61: cursor on a non-last visual line — only that line gains the ghost", () => {
 		const lines = makeLines({ text: "hi" });
@@ -1752,7 +1752,7 @@ describe("real pi-tui editor integration", () => {
 			ed.focused = true;
 			const focused = ed.render(width);
 			for (const line of focused)
-				expect(visibleWidth(line)).toBeLessThanOrEqual(width);
+				expect(visibleWidth(line.replace(CURSOR_MARKER, ""))).toBeLessThanOrEqual(width);
 			const focusedJoin = focused.join("\n");
 			// The ghost only fits when the editor content width allows it; at
 			// width 1-2 nothing can render. Width-safety holds at every width.
@@ -6414,7 +6414,8 @@ describe("host adapter oracles", () => {
 			const ghostRow = entry.overlayGhost([cursorRow], prefix + "C", cap + 1)[0]!;
 			expect(ghostRow).toContain(marker);
 			expect(ghostRow).toContain(prefix);
-			expect(hostTui.visibleWidth(ghostRow)).toBe(cap + 1);
+			// The host removes its cursor marker before writing the row to the terminal.
+			expect(hostTui.visibleWidth(ghostRow.replace(marker, ""))).toBe(cap + 1);
 
 			if (omp) {
 				expect(omp17Tui.matchesKey("\x08", "ctrl+backspace")).toBe(true);

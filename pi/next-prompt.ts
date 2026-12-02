@@ -4,6 +4,8 @@
  * Pi provides the @earendil-works/* imports at runtime.
  */
 // @bun
+var __require = import.meta.require;
+
 // src/entry-pi.ts
 import {
   CONFIG_DIR_NAME,
@@ -786,18 +788,18 @@ function overlayGhost(lines, ghost, width) {
     }
     if (contentIdx === -1)
       return lines;
-    const line = result[contentIdx];
-    const plain = stripAnsi(line, cursorMarker);
+    const line2 = result[contentIdx];
+    const plain = stripAnsi(line2, cursorMarker);
     if (plain.trim().length > 0)
       return lines;
-    const lineVisible = visibleWidth(line);
+    const lineVisible = visibleWidth(line2);
     const cap = Math.max(1, lineVisible);
-    const ghostSlice = visibleWidth(ghost) > cap ? truncateToWidth(ghost, cap) : ghost;
-    if (!ghostSlice)
+    const ghostSlice2 = visibleWidth(ghost) > cap ? truncateToWidth(ghost, cap) : ghost;
+    if (!ghostSlice2)
       return lines;
-    const ghostStyled = `${DIM_START}${ghostSlice}${DIM_END}`;
-    const pad = " ".repeat(Math.max(0, lineVisible - visibleWidth(ghostSlice)));
-    result[contentIdx] = ghostStyled + pad;
+    const ghostStyled2 = `${DIM_START}${ghostSlice2}${DIM_END}`;
+    const pad = " ".repeat(Math.max(0, lineVisible - visibleWidth(ghostSlice2)));
+    result[contentIdx] = ghostStyled2 + pad;
     return result;
   }
   const line = result[cursorLineIdx];
@@ -2209,55 +2211,55 @@ var adapter = {
 var extension = createNextPromptExtension(adapter);
 var entry_pi_default = extension;
 export {
-  DEFAULT_ACCEPT_KEY,
-  DEFAULT_ALLOW_CROSS_PROVIDER,
-  DEFAULT_AUTO_SUGGEST,
-  DEFAULT_ENABLED,
-  DEFAULT_ENHANCE_ENABLED,
-  DEFAULT_ENHANCE_KEY,
-  DEFAULT_REARM_MS,
-  DEFAULT_SUGGEST_KEY,
-  ENHANCE_SYSTEM_PROMPT,
-  SUGGESTION_BATCH_SIZE,
-  SYSTEM_PROMPT,
-  THINKING_OPTIONS,
-  buildEnhanceRequest,
-  buildMessages,
-  buildTranscript,
-  configureInteractively,
-  createNextPromptExtension,
-  entry_pi_default as default,
-  destinationOf,
-  detectHost,
-  formatModelOption,
-  formatSuggestionHint,
-  ghostEditorClass,
-  handleEnhanceKey,
-  humanizeKey,
-  isInteractiveContext,
-  isKittyKeyRelease,
-  isLeftArrow,
-  isRightArrow,
-  loadConfig,
-  loadConfigDetailed,
-  loadEffectiveConfig,
-  matchesAcceptKeyRaw,
-  omp19PreemptedKey,
-  overlayGhost,
-  parseModelOption,
-  parseSuggestionBatch,
-  projectTrustedForHost,
-  redactSecrets,
-  resetEnhanceRuntime,
-  resolveSuggestionModel,
-  revertEnhance,
-  sameDestination,
-  sanitizeEnhancedPrompt,
-  sanitizeSuggestion,
-  sanitizeTerminalText,
-  saveConfig,
-  setOmpCompletionModuleForTests,
-  shouldTrigger,
+  suggestionKey,
   suggestionCodePointCap,
-  suggestionKey
+  shouldTrigger,
+  setOmpCompletionModuleForTests,
+  saveConfig,
+  sanitizeTerminalText,
+  sanitizeSuggestion,
+  sanitizeEnhancedPrompt,
+  sameDestination,
+  revertEnhance,
+  resolveSuggestionModel,
+  resetEnhanceRuntime,
+  redactSecrets,
+  projectTrustedForHost,
+  parseSuggestionBatch,
+  parseModelOption,
+  overlayGhost,
+  omp19PreemptedKey,
+  matchesAcceptKeyRaw,
+  loadEffectiveConfig,
+  loadConfigDetailed,
+  loadConfig,
+  isRightArrow,
+  isLeftArrow,
+  isKittyKeyRelease,
+  isInteractiveContext,
+  humanizeKey,
+  handleEnhanceKey,
+  ghostEditorClass,
+  formatSuggestionHint,
+  formatModelOption,
+  detectHost,
+  destinationOf,
+  entry_pi_default as default,
+  createNextPromptExtension,
+  configureInteractively,
+  buildTranscript,
+  buildMessages,
+  buildEnhanceRequest,
+  THINKING_OPTIONS,
+  SYSTEM_PROMPT,
+  SUGGESTION_BATCH_SIZE,
+  ENHANCE_SYSTEM_PROMPT,
+  DEFAULT_SUGGEST_KEY,
+  DEFAULT_REARM_MS,
+  DEFAULT_ENHANCE_KEY,
+  DEFAULT_ENHANCE_ENABLED,
+  DEFAULT_ENABLED,
+  DEFAULT_AUTO_SUGGEST,
+  DEFAULT_ALLOW_CROSS_PROVIDER,
+  DEFAULT_ACCEPT_KEY
 };
