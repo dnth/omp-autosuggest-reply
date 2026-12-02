@@ -167,6 +167,7 @@ afterEach(() => {
 	rmSync(tmpHome, { recursive: true, force: true });
 	// Never leak an OMP completion-module override across tests.
 	setOmpCompletionModuleForTests(undefined);
+	createNextPromptExtension(piTestAdapter);
 	// F-13: never leak fake timers across tests.
 	vi.useRealTimers();
 });
@@ -5670,6 +5671,7 @@ describe("enhance key handling (onTerminalInput)", () => {
 			widgetTui: tui,
 			completeSimpleResult: textReply("Fix the regression in PR #123."),
 		});
+		createNextPromptExtension(piTestAdapter);
 		install(fake.pi);
 		ensureTestEnabled();
 		await fake.handlers.get("session_start")!({}, fake.ctx);
@@ -6303,6 +6305,7 @@ describe("host adapter oracles", () => {
 				enhanceKey: "ctrl+backspace",
 				maxSuggestionChars: cap,
 			}));
+			if (omp) createNextPromptExtension(piTestAdapter);
 			entry.default(fake.pi);
 			await fake.handlers.get("session_start")!({}, fake.ctx);
 
@@ -6342,7 +6345,6 @@ describe("host adapter oracles", () => {
 			else process.env.PI_TUI_RAW_BACKSPACE_IS_CTRL = originalOverride;
 			if (originalWindowsTerminal === undefined) delete process.env.WT_SESSION;
 			else process.env.WT_SESSION = originalWindowsTerminal;
-			createNextPromptExtension(piTestAdapter);
 		}
 	});
 });
@@ -6949,7 +6951,6 @@ describe("OMP 19 composer input surface", () => {
 			expect(fake.calls.ompComplete).toHaveLength(1);
 		} finally {
 			omp19Keymap.setWidgetKeymap();
-			createNextPromptExtension(piTestAdapter);
 		}
 	});
 

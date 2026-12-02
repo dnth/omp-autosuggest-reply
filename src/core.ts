@@ -3750,7 +3750,10 @@ export function createNextPromptExtension(
 	adapter: HostAdapter,
 ): (pi: ExtensionAPI) => void {
 	activeHost = adapter;
-	return nextPromptExtension;
+	return (pi) => {
+		activeHost = adapter;
+		nextPromptExtension(pi);
+	};
 }
 
 /**

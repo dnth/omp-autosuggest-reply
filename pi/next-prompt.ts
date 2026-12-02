@@ -2120,7 +2120,10 @@ function nextPromptExtension(pi) {
 }
 function createNextPromptExtension(adapter) {
   activeHost = adapter;
-  return nextPromptExtension;
+  return (pi) => {
+    activeHost = adapter;
+    nextPromptExtension(pi);
+  };
 }
 async function configureInteractively(ctx, current) {
   const update = {};
