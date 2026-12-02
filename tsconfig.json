@@ -14,6 +14,6 @@
     "forceConsistentCasingInFileNames": true,
     "resolveJsonModule": true
   },
-  "include": ["*.ts"],
-  "exclude": ["omp-contract.d.ts"]
+  "include": ["next-prompt.test.ts", "bun-test-shim.d.ts", "src/**/*.ts"],
+  "exclude": ["omp-contract.d.ts", "next-prompt.ts", "omp18/**/*.ts", "omp19-contract.d.ts", "pi/**/*.ts", "scripts/**/*.ts"]
 }

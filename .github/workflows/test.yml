@@ -28,8 +28,14 @@ jobs:
       - name: Typecheck
         run: bun run typecheck
 
+      - name: Typecheck OMP 19 entry
+        run: bun run typecheck:omp19
+
       - name: Run unit tests
         run: bun test
+
+      - name: Verify Pi bundle is current
+        run: bun run verify:pi-bundle
 
       - name: Verify package contents
         run: bun run verify:package
@@ -71,13 +77,13 @@ jobs:
       - name: Run unit tests against pi ${{ matrix.pi-version }}
         run: bun test
 
-  # OMP dual-compatibility: the extension must typecheck against the pinned
-  # OMP 17.2.12 API surface (@oh-my-pi/* dev-only test deps, never in
-  # peerDependencies or runtime imports), pass the full unit suite including
-  # the OMP-shaped controller fixtures, and be loadable by an isolated OMP
-  # profile with a clean `omp plugin doctor`. The `omp` binary comes from the
-  # pinned @oh-my-pi/pi-coding-agent dev dependency.
+  # Legacy OMP entry compatibility: typecheck against the pinned
+  # OMP 17.2.12 API surface from the dev dependencies. The runtime TUI imports
+  # resolve to the running OMP host's modules. This job also runs the unit suite
+  # and checks the package in an isolated profile with `omp plugin doctor`.
+  # The `omp` binary comes from the pinned @oh-my-pi/pi-coding-agent dependency.
   omp-compat:
+    name: OMP 17.2.12 legacy entry
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -107,17 +113,29 @@ jobs:
           mkdir -p /tmp/np-pack
           npm pack --pack-destination /tmp/np-pack
 
-      - name: Install into an isolated OMP profile
+      - name: Install the packaged legacy entry on OMP 17.2.12
         run: |
           mkdir -p /tmp/np-extracted
           tar -xzf /tmp/np-pack/omp-autosuggest-reply-*.tgz -C /tmp/np-extracted
-          OMP_PROFILE=next-prompt-ci ./node_modules/.bin/omp plugin install /tmp/np-extracted/package
+          manifest=/tmp/np-extracted/package/package.json
+          jq '.omp.extensions = ["./omp18/next-prompt.ts"]' "$manifest" > "$manifest.tmp"
+          mv "$manifest.tmp" "$manifest"
+          OMP_PROFILE=next-prompt-ci bun ./node_modules/@oh-my-pi/pi-coding-agent/dist/cli.js plugin install /tmp/np-extracted/package
 
       - name: Require zero plugin errors via omp plugin doctor
         run: |
-          OMP_PROFILE=next-prompt-ci ./node_modules/.bin/omp plugin doctor --json > /tmp/doctor.json
+          OMP_PROFILE=next-prompt-ci bun ./node_modules/@oh-my-pi/pi-coding-agent/dist/cli.js plugin doctor --json > /tmp/doctor.json
           cat /tmp/doctor.json
           errors=$(jq '[.[] | select(.status == "error")] | length' /tmp/doctor.json)
           if [ "$errors" -ne 0 ]; then
             echo "omp plugin doctor reported $errors error(s)"; exit 1
           fi
+
+      - name: Load the extracted legacy entry on OMP 17.2.12
+        shell: bash
+        run: |
+          printf '%s\n' '{"id":"next-prompt-load","type":"get_available_commands"}' |
+            OMP_PROFILE=next-prompt-ci OPENAI_API_KEY=offline-load-check timeout 30s \
+              bun ./node_modules/@oh-my-pi/pi-coding-agent/dist/cli.js --model openai/gpt-4o \
+              --mode rpc --no-session --no-extensions --extension /tmp/np-extracted/package/omp18/next-prompt.ts |
+            jq -es 'any(.[]; .id == "next-prompt-load" and .success and any(.data.commands[]; .name == "autosuggest-reply" and .source == "extension"))'

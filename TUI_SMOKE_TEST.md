@@ -3,9 +3,9 @@
 Terminal-rendering and live-interaction behavior cannot be fully verified in
 unit tests (the automated suite covers the editor/rendering contracts via real
 pi-tui `Editor`/`CustomEditor` integration tests, but not a live terminal).
-Before any release, run every check below in a real pi session (0.84.0+) AND a
-real OMP session (17.2.x), ideally on **at least two terminal emulators** per
-host, and record the result.
+Before any release, run every applicable check below in real sessions on Pi
+and both [supported OMP versions](README.md#compatibility), ideally on **at least
+two terminal emulators** per host, and record the results.
 
 **Status legend:** `[ ]` not run · `[x]` passed · `[!]` failed (blocker: fix
 before release, note the failure)
@@ -17,24 +17,45 @@ case passes.**
 The extension is off by default. Run the opt-in checks first; for every later
 interactive case, turn the current session on with `/autosuggest-reply on` (or
 deliberately set `"enabled": true`). Command usage is owned by the
-[README](./README.md#command-autosuggest-reply-onoffstatusconfigure).
+[README](./README.md#command-autosuggest-reply-onoffsuggeststatusconfigure).
 
-## Opt-in and live session control (both hosts)
+## Candidate setup
+
+From the candidate worktree, select the installed binary for each version and
+launch its matching entry. The examples use isolated profiles and disable
+automatic extension discovery. Run the Pi bundle build first if you edited `src/`.
+
+```bash
+worktree="$PWD"
+pi_profile="$(mktemp -d)"
+PI_CODING_AGENT_DIR="$pi_profile" pi --no-extensions --session-dir "$pi_profile/sessions" --extension "$worktree/pi/next-prompt.ts"
+OMP_PROFILE=next-prompt-smoke-18 omp-18.22.2.bak --no-extensions --extension "$worktree/omp18/next-prompt.ts"
+OMP_PROFILE=next-prompt-smoke-19 omp-19.3.0.bak --no-extensions --extension "$worktree/next-prompt.ts"
+```
+
+Use the equivalent binary name if installed under another name. Set up model
+access in the smoke profiles before running cases that call a model. Reuse
+the same `pi_profile` when restarting Pi for a lifecycle check.
+
+- [ ] For the separate headless load check, add `--no-session -p "Reply OK"` to
+  each launch command and confirm startup reports no extension-load error.
+
+## Opt-in and live session control
 
 - [ ] With no `enabled` config, start a session and let a turn settle: no
   suggestion model call, input listener, custom editor, or status badge appears.
 - [ ] `/autosuggest-reply status` reports this session OFF and the configured
-  default off; command argument completion offers `on`, `off`, `status`, and
-  `configure`.
+  default off. Command argument completion offers `on`, `off`, `suggest`,
+  `status`, and `configure`.
 - [ ] `/autosuggest-reply on` immediately enables suggestions plus prompt
   enhancement without a reload; `status` reports ON, and a status badge appears
   when the host supports extension status entries.
 - [ ] `/autosuggest-reply off` immediately clears suggestion UI and the badge,
   aborts in-flight suggestion/enhancement work, restores the prior/default
   editor, and prevents later model calls; `status` reports OFF.
-- [ ] After overriding the live state, run `/reload` and `/new`: each new
-  session resets to the configured `enabled` default rather than retaining the
-  previous session's toggle.
+- [ ] After overriding the live state, run `/new` on each host. Also run
+  `/reload` on Pi and restart OMP with the same candidate profile. Verify
+  each new session takes its configured `enabled` default.
 - [ ] `/autosuggest-reply configure` opens the existing settings walkthrough,
   including the new-session default, saves successfully, and reloads the host.
 
@@ -79,18 +100,31 @@ Run each sequence in `widget`, `ghost`, and `both`:
 - [ ] Configure `"acceptKey": "tab"` → extension warns and ignores it;
   Tab continues to drive autocomplete and never fills the editor.
 
-### Editor integration
+### Editor integration (Pi / OMP 18)
+
+For the Pi coexistence check, add `--extension "/absolute/path/to/other-editor.ts"`
+to the Pi candidate launch command alongside the next-prompt entry. Use
+`"enabled": false` and `"renderMode": "ghost"` for next-prompt. Confirm the
+other extension owns the input editor before running `/autosuggest-reply on`.
 
 - [ ] IME input and wide Unicode cursor placement (CJK/emoji) work with the
   ghost installed; the cursor block stays on the correct grapheme.
 - [ ] History browsing (up/down), undo, kill-ring, and paste behave normally
   with the ghost editor installed.
-- [ ] Run `/reload`, `/new`, `/resume`, `/fork`, and `/clone`; acceptance and
-  rendering continue without duplicate listeners or double-installed editors
-  (no double ghost/widgets, no doubled accept key).
-- [ ] Run alongside another custom-editor extension: next-prompt warns, still
-  tries ghost mode, and only falls back to widget mode if ghost rendering
-  actually fails (prior owner restored, suggestion still appears below the box).
+- [ ] **Pi.** Run a turn in the candidate session so it can be resumed. Then exercise
+  `/reload`, `/new`, `/resume`, `/fork`, and `/clone` with the same profile.
+  Confirm acceptance and rendering work without duplicate listeners or editors.
+- [ ] **OMP 18.** Save a turn, then test `/new`, `/resume`, and `/fork`.
+  Restart with the same candidate profile and verify fresh initialization.
+  Confirm acceptance and rendering work without duplicate listeners or editors.
+- [ ] **Pi.** Start with another custom editor installed. Next-prompt warns
+  about the existing editor and tries ghost mode. If ghost rendering fails
+  while next-prompt owns the editor, it restores the prior editor and shows
+  suggestions in the widget.
+- [ ] **OMP 18.22.2.** Start with next-prompt in ghost mode and confirm a
+  suggestion renders inline. Run `/autosuggest-reply off` and confirm the
+  default editor is restored. If ghost rendering fails, confirm next-prompt
+  restores the default editor and shows suggestions in the widget.
 
 ### Model / lifecycle error paths
 
@@ -134,27 +168,30 @@ Run each sequence in `widget`, `ghost`, and `both`:
 
 ## OMP smoke cases
 
-Setup: install the fork with `omp plugin install github:dnth/omp-autosuggest-reply`,
-then run `omp plugin doctor` (expect zero plugin errors) before the interactive
-checks.
-
-- [ ] `omp plugin doctor` passes with the package installed; then enable this
-  session with `/autosuggest-reply on` for the interactive cases below.
+Use the corresponding command in [Candidate setup](#candidate-setup) and
+enable each interactive session with `/autosuggest-reply on`.
 - [ ] Interactive session reaches a below-editor widget suggestion after the
   **final** `agent_end` (editor empty, agent idle).
 - [ ] Tool-loop / automatic-retry continuation shows **no** intermediate
   suggestion (only the terminal completion does).
-- [ ] `renderMode: "ghost"` and `renderMode: "both"` render inline ghost text in
-  the input box after the caret (empty editor), with a usable widget in `both`;
-  accept fills the editor exactly once; delete-to-empty re-arms the last
-  suggestion after `rearmDelayMs` without a second model call; ghost render
-  failure falls back to the default editor + widget.
-- [ ] Widget accept (Enter) fills the editor exactly once and the raw key is
-  consumed so the prompt is not sent; left/right or Alt+< / Alt+> wrap this
-  turn's batch; any other key dismisses and passes through; delete-to-empty
-  re-arms the cached suggestion without a second model call.
-- [ ] Input submit, new agent start, session reload, and shutdown prevent any
-  stale widget output from an in-flight request.
+- [ ] (OMP 18) `renderMode: "ghost"` and `renderMode: "both"` render inline
+  ghost text in the input box after the caret (empty editor), with a usable
+  widget in `both`; accept fills the editor exactly once; delete-to-empty
+  re-arms the last suggestion after `rearmDelayMs` without a second model call;
+  ghost render failure falls back to the widget and restores the default
+  editor.
+- [ ] (OMP 19) With `renderMode: "ghost"` or `"both"`, the session warns once and
+  renders the widget below the input; no editor is replaced. With `"widget"` the
+  warning does not appear.
+- [ ] Widget accept (Enter) fills the editor exactly once. The prompt is sent
+  only on a second Enter. Left/right or Alt+< / Alt+> wrap this turn's batch.
+  Typing a character dismisses the suggestion and inserts the character.
+  After acceptance, Backspace to empty re-arms the cached suggestion without
+  a second model call. See the [OMP 19 input limitations](README.md#omp-19-input-limitations)
+  for host-handled edits.
+- [ ] Input submit, new agent start, session changes, and shutdown prevent any
+  stale widget output from an in-flight request. Restart with the same
+  candidate profile to check fresh OMP initialization.
 - [ ] Headless / print / RPC modes create no completion request.
 - [ ] With `allowCrossProvider: true`, cross-destination suggestions and prompt
   enhancement use the configured model without a dialog; with `false`, they

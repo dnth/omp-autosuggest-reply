@@ -8,7 +8,10 @@ declare module "bun:test" {
 	export namespace test {
 		function each<T>(
 			cases: readonly T[],
-		): (name: string, fn: (value: T) => void | Promise<void>) => void;
+		): (
+			name: string,
+			fn: (...values: T extends readonly unknown[] ? [...T] : [T]) => void | Promise<void>,
+		) => void;
 	}
 	export function expect<T>(value: T): {
 		toBe(expected: T): void;

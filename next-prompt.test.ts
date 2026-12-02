@@ -6,6 +6,7 @@
  */
 
 import { afterEach, beforeEach, describe, expect, test, vi } from "bun:test";
+import { createOmp19Adapter } from "./src/omp19-adapter.ts";
 import {
 	existsSync,
 	mkdtempSync,
@@ -22,17 +23,36 @@ import {
 	CURSOR_MARKER,
 	Editor,
 	getKeybindings,
+	type KeyId,
 	matchesKey,
+	truncateToWidth,
 	visibleWidth,
 } from "@earendil-works/pi-tui";
 import { CustomEditor } from "@earendil-works/pi-coding-agent";
 import type { Api, AssistantMessage } from "@earendil-works/pi-ai";
+
+const OMP_17_TUI_SPECIFIER = "@oh-my-pi/pi-tui";
+/**
+ * Key and width functions from the pinned `@oh-my-pi/pi-tui` 17.2.12.
+ * Deliberately NOT statically imported: its type graph changes overload
+ * resolution project-wide (its index re-exports itself by name), so the
+ * tests read its runtime only (the
+ * specifier is a variable, never a literal module) and type the boundary
+ * structurally.
+ */
+const omp17Tui = (await import(OMP_17_TUI_SPECIFIER)) as {
+	CURSOR_MARKER: string;
+	matchesKey(data: string, keyId: string): boolean;
+	truncateToWidth(text: string, maxWidth: number, ellipsis?: string): string;
+	visibleWidth(text: string): number;
+};
 
 import {
 	buildMessages,
 	buildTranscript,
 	buildEnhanceRequest,
 	configureInteractively,
+	createNextPromptExtension,
 	DEFAULT_ACCEPT_KEY,
 	DEFAULT_AUTO_SUGGEST,
 	DEFAULT_SUGGEST_KEY,
@@ -41,7 +61,8 @@ import {
 	detectHost,
 	formatModelOption,
 	formatSuggestionHint,
-	GhostEditor,
+	ghostEditorClass,
+	handleEnhanceKey,
 	humanizeKey,
 	isInteractiveContext,
 	isLeftArrow,
@@ -49,6 +70,7 @@ import {
 	loadConfig,
 	loadEffectiveConfig,
 	isKittyKeyRelease,
+	omp19PreemptedKey,
 	matchesAcceptKeyRaw,
 	overlayGhost,
 	parseModelOption,
@@ -68,12 +90,63 @@ import {
 	SYSTEM_PROMPT,
 	THINKING_OPTIONS,
 	type BranchEntry,
+	type EnhanceController,
+	type GhostEditor,
+	type GhostEditorClass,
+	type HostAdapter,
 	type HostKind,
 	type NextPromptConfig,
 	type OmpCompletionModule,
 	type SuggestionCtx,
 	type SuggestionState,
-} from "./next-prompt.ts";
+} from "./src/core.ts";
+
+// ---------------------------------------------------------------------------
+// Host adapters under test
+// ---------------------------------------------------------------------------
+// The controller under test is host-neutral; each fake installs the adapter of
+// the host it models. Both legacy adapters use that host's own matcher,
+// width functions, marker, and editor — no copied semantics.
+const piTestAdapter: HostAdapter = {
+	configDirName: ".pi",
+	getAgentDir: () => process.env.PI_CODING_AGENT_DIR!,
+	cursorMarker: CURSOR_MARKER,
+	matchesKey: (data, keyId) => matchesKey(data, keyId as KeyId),
+	visibleWidth,
+	truncateToWidth: (text, maxWidth) => truncateToWidth(text, maxWidth, ""),
+	CustomEditor,
+};
+
+const omp18TestAdapter: HostAdapter = {
+	configDirName: ".omp",
+	getAgentDir: () => process.env.PI_CODING_AGENT_DIR!,
+	cursorMarker: omp17Tui.CURSOR_MARKER,
+	matchesKey: (data, keyId) => omp17Tui.matchesKey(data, keyId),
+	visibleWidth: (text) => omp17Tui.visibleWidth(text),
+	truncateToWidth: (text, maxWidth) =>
+		omp17Tui.truncateToWidth(text, maxWidth, ""),
+	CustomEditor,
+};
+
+const omp19KeyIdSpecifier = "omp19-test-agent/config/keybindings/key-id";
+const { canonicalKeyId }: { canonicalKeyId(keyId: string): string } =
+	await import(omp19KeyIdSpecifier);
+const omp19KeymapSpecifier = "omp19-test-tui/term/keymap";
+const omp19Keymap: {
+	setWidgetKeymap(overrides?: Partial<Record<"editor.deleteCharBackward" | "editor.deleteCharForward", readonly string[]>>): void;
+	widgetKeyBound(id: string, action: "editor.deleteCharBackward"): boolean;
+	widgetActionOf<A extends string>(id: string, actions: readonly A[]): A | undefined;
+} = await import(omp19KeymapSpecifier);
+
+const omp19TestAdapter = createOmp19Adapter({
+	configDirName: ".omp",
+	getAgentDir: () => process.env.PI_CODING_AGENT_DIR!,
+	canonicalKeyId,
+	visibleWidth,
+	truncateToWidth: (text, maxWidth) => truncateToWidth(text, maxWidth, ""),
+}, omp19Keymap.widgetActionOf);
+
+createNextPromptExtension(piTestAdapter);
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -94,6 +167,7 @@ afterEach(() => {
 	rmSync(tmpHome, { recursive: true, force: true });
 	// Never leak an OMP completion-module override across tests.
 	setOmpCompletionModuleForTests(undefined);
+	createNextPromptExtension(piTestAdapter);
 	// F-13: never leak fake timers across tests.
 	vi.useRealTimers();
 });
@@ -1486,7 +1560,7 @@ describe("overlayGhost", () => {
 		expect(cursorLine).toContain("\x1b[2m");
 		expect(cursorLine).toContain("\x1b[22m");
 		// P2-4: assert the rendered line never exceeds the requested width.
-		expect(visibleWidth(cursorLine)).toBeLessThanOrEqual(WIDTH);
+		expect(visibleWidth(cursorLine.replace(CURSOR_MARKER, ""))).toBeLessThanOrEqual(WIDTH);
 	});
 	test("T61: cursor on a non-last visual line — only that line gains the ghost", () => {
 		const lines = makeLines({ text: "hi" });
@@ -1639,14 +1713,46 @@ describe("real pi-tui editor integration", () => {
 		};
 	}
 
+	test.each(["auto", "explicit"] as const)("cached %s rewrite stays out of the draft when a model write is refused", (mode) => {
+		const original = "Original draft.";
+		const cached = "Review 📄 #1.";
+		let draft = original;
+		const state = mkGhostState({
+			getEditorText: () => draft,
+			setEditorText: (text, modelGenerated) => {
+				if (modelGenerated && text === cached) return false;
+				draft = text;
+			},
+		});
+		const enhance: EnhanceController = {
+			enabled: true,
+			key: "ctrl+up",
+			runtime: {
+				pending: false,
+				showing: "original",
+				original,
+				enhanced: cached,
+				...(mode === "auto" ? { order: ["enhance"], results: { enhance: cached } } : {}),
+			},
+			trigger: () => { throw new Error("Unexpected model request"); },
+			showHint: () => {},
+			abort: () => {},
+		};
+		handleEnhanceKey(state, enhance);
+		expect(draft).toBe(original);
+		expect(enhance.runtime.showing).toBe("original");
+		if (mode === "auto") expect(enhance.runtime.results?.enhance).toBeNull();
+		else expect(enhance.runtime.enhanced).toBeUndefined();
+	});
+
 	test("E1: ghost overlay renders width-safe, focused and unfocused, at 1/2/10/40/120", () => {
 		for (const width of [1, 2, 10, 40, 120]) {
 			const state = mkGhostState({ suggestion: "suggestion text" });
-			const ed = new GhostEditor(mkTui(), mkTheme(), {} as never, state);
+			const ed = new (ghostEditorClass())(mkTui(), mkTheme(), {} as never, state);
 			ed.focused = true;
 			const focused = ed.render(width);
 			for (const line of focused)
-				expect(visibleWidth(line)).toBeLessThanOrEqual(width);
+				expect(visibleWidth(line.replace(CURSOR_MARKER, ""))).toBeLessThanOrEqual(width);
 			const focusedJoin = focused.join("\n");
 			// The ghost only fits when the editor content width allows it; at
 			// width 1-2 nothing can render. Width-safety holds at every width.
@@ -1655,7 +1761,7 @@ describe("real pi-tui editor integration", () => {
 			}
 			expect(focusedJoin).toContain(CURSOR_MARKER);
 
-			const unfocused = new GhostEditor(mkTui(), mkTheme(), {} as never, state);
+			const unfocused = new (ghostEditorClass())(mkTui(), mkTheme(), {} as never, state);
 			unfocused.focused = false;
 			const unfocusedLines = unfocused.render(width);
 			for (const line of unfocusedLines)
@@ -1670,7 +1776,7 @@ describe("real pi-tui editor integration", () => {
 
 	test("E2: ghost overlay never emits partial ANSI fragments", () => {
 		const state = mkGhostState({ suggestion: "suggestion" });
-		const ed = new GhostEditor(mkTui(), mkTheme(), {} as never, state);
+		const ed = new (ghostEditorClass())(mkTui(), mkTheme(), {} as never, state);
 		ed.focused = true;
 		for (const line of ed.render(40)) {
 			// After stripping all known ANSI sequences and the (zero-width)
@@ -1685,7 +1791,7 @@ describe("real pi-tui editor integration", () => {
 
 	test("E3: ghost preserves base text and mid-line cursor position", () => {
 		const state = mkGhostState({ suggestion: "ghost" });
-		const ed = new GhostEditor(
+		const ed = new (ghostEditorClass())(
 			mkTui(),
 			mkTheme(),
 			getKeybindings() as never,
@@ -1732,7 +1838,7 @@ describe("real pi-tui editor integration", () => {
 			getEditorText: () => ed.getText(),
 			setEditorText: text => ed.setText(text),
 		});
-		ed = new GhostEditor(mkTui(), mkTheme(), getKeybindings() as never, state);
+		ed = new (ghostEditorClass())(mkTui(), mkTheme(), getKeybindings() as never, state);
 		ed.focused = true;
 
 		ed.handleInput("a");
@@ -1754,7 +1860,7 @@ describe("real pi-tui editor integration", () => {
 			state.renderMode = "widget";
 			state.renderGhost = undefined;
 		};
-		const ed = new GhostEditor(mkTui(), mkTheme(), {} as never, state);
+		const ed = new (ghostEditorClass())(mkTui(), mkTheme(), {} as never, state);
 		ed.focused = true;
 		ed.setText("abc");
 		// Make the ghost overlay itself throw (e.g. an unexpected render error).
@@ -2225,7 +2331,7 @@ function makeFake(opts: {
 
 async function setup(opts: Parameters<typeof makeFake>[0]) {
 	const fake = makeFake(opts);
-	const factory = (await import("./next-prompt.ts")).default;
+	const factory = createNextPromptExtension(piTestAdapter);
 	factory(fake.pi);
 	ensureTestEnabled();
 	// Trigger session_start so the controller installs the editor and captures it.
@@ -2254,10 +2360,7 @@ const OMP_RESOLVER = (async () => "sk-omp-test") as never;
 function makeOmpFake(opts: {
 	branch?: BranchEntry[];
 	idle?: boolean;
-	completeSimpleResult?: {
-		content: Array<{ type: "text"; text: string }>;
-		stopReason: string;
-	};
+	completeSimpleResult?: ReturnType<typeof textReply> | Promise<ReturnType<typeof textReply>>;
 	/** Per-call replies for `completeSimple`, indexed by call order. */
 	completeSimpleResults?: Array<{
 		content: Array<{ type: "text"; text: string }>;
@@ -2273,6 +2376,8 @@ function makeOmpFake(opts: {
 	hasUI?: boolean;
 	/** Omit the hasUI key entirely (context with neither host marker — B9). */
 	omitHasUI?: boolean;
+	theme?: { symbol(key: string): string };
+	widgetTui?: unknown;
 	confirmResult?:
 		| boolean
 		| Promise<boolean>
@@ -2283,6 +2388,11 @@ function makeOmpFake(opts: {
 	selectUnavailable?: boolean;
 	/** The constructed GhostEditor's tui.requestRender throws (ghost render pipeline fails). */
 	requestRenderThrows?: boolean;
+	/**
+	 * OMP 19 shape: `ui.composer.addKeyHandler` is the input surface, while
+	 * `onTerminalInput` and `setEditorComponent` are gone.
+	 */
+	composerOnly?: boolean;
 }): {
 	pi: import("@earendil-works/pi-coding-agent").ExtensionAPI;
 	ctx: unknown;
@@ -2294,6 +2404,17 @@ function makeOmpFake(opts: {
 		| undefined;
 	inputListeners: Array<(data: string) => { consume?: boolean } | undefined>;
 	deliverInput: (data: string) => void;
+	/** Deliver a decoded key through the composer hook(s); true when consumed. */
+	deliverKey: (id: string, raw: string, kind?: "press" | "repeat") => boolean;
+	/** Deliver raw terminal input through the onTerminalInput listener(s). */
+	deliverRaw: (data: string) => { consume?: boolean } | undefined;
+	keyHandlers: Array<
+		(key: {
+			id: string;
+			raw: string;
+			kind: "press" | "repeat" | "release";
+		}) => boolean
+	>;
 	unsubInputCalls: number;
 	editor: import("@earendil-works/pi-tui").Editor;
 	calls: {
@@ -2347,11 +2468,23 @@ function makeOmpFake(opts: {
 		selects: [] as Array<[string, string[]]>,
 	};
 	let editorText = "";
+	const decorators = new Set<(text: string) => readonly never[]>();
+	const setEditorText = (text: string) => {
+		editorText = text;
+		for (const decorate of decorators) decorate(text);
+	};
 	let inputHandler:
 		| ((data: string) => { consume?: boolean } | undefined)
 		| undefined;
 	const inputListeners: Array<
 		(data: string) => { consume?: boolean } | undefined
+	> = [];
+	const keyHandlers: Array<
+		(key: {
+			id: string;
+			raw: string;
+			kind: "press" | "repeat" | "release";
+		}) => boolean
 	> = [];
 	let unsubInputCalls = 0;
 	let widgetContent: string[] | undefined;
@@ -2387,13 +2520,9 @@ function makeOmpFake(opts: {
 						reasoning: options?.reasoning,
 					});
 					if (opts.completeSimpleError) throw opts.completeSimpleError;
-					return (
-						(opts.completeSimpleResults?.[calls.ompComplete.length - 1] ??
-							opts.completeSimpleResult ?? {
-							content: [{ type: "text" as const, text: "suggestion" }],
-							stopReason: "stop",
-						}) as unknown as AssistantMessage
-					);
+					const reply = opts.completeSimpleResults?.[calls.ompComplete.length - 1] ??
+						opts.completeSimpleResult ?? textReply("suggestion");
+					return reply as unknown as AssistantMessage | Promise<AssistantMessage>;
 				},
 			};
 	setOmpCompletionModuleForTests(() => {
@@ -2418,6 +2547,7 @@ function makeOmpFake(opts: {
 		ui: {
 			notify: (m: string, t: "info" | "warning" | "error" = "info") =>
 				calls.notifies.push([m, t]),
+			theme: opts.theme,
 			...(opts.selectUnavailable
 				? {}
 				: {
@@ -2439,8 +2569,33 @@ function makeOmpFake(opts: {
 						: (opts.confirmResult ?? true);
 				return typeof result === "boolean" ? result : await result;
 			},
+			...(opts.composerOnly
+				? {
+						composer: {
+							addDecorator: (decorate: (text: string) => readonly never[]) => {
+								decorators.add(decorate);
+								return () => { decorators.delete(decorate); };
+							},
+							addKeyHandler: (
+								handler: (key: {
+									id: string;
+									raw: string;
+									kind: "press" | "repeat" | "release";
+								}) => boolean,
+							) => {
+								keyHandlers.push(handler);
+								return () => {
+									const idx = keyHandlers.indexOf(handler);
+									if (idx >= 0) keyHandlers.splice(idx, 1);
+								};
+							},
+						},
+					}
+				: {}),
 			onTerminalInput: (
-				handler: (data: string) => { consume?: boolean } | undefined,
+				handler: (
+					data: string,
+				) => { consume?: boolean } | undefined,
 			) => {
 				inputHandler = handler;
 				inputListeners.push(handler);
@@ -2452,42 +2607,54 @@ function makeOmpFake(opts: {
 				};
 			},
 			getEditorText: () => editorText,
-			setEditorText: (text: string) => {
-				editorText = text;
-			},
+			setEditorText,
 			setWidget: (
 				_key: string,
-				content: string[] | undefined,
+				content: string[] | ((tui: unknown) => unknown) | undefined,
 				_options?: { placement?: string },
 			) => {
-				widgetContent = content;
+				if (typeof content === "function") content(opts.widgetTui);
+				else widgetContent = content;
 			},
-			// OMP shape: setEditorComponent exists, getEditorComponent does not.
-			setEditorComponent: (
-				factory:
-					| ((tui: unknown, theme: unknown, kb: unknown) => unknown)
-					| undefined,
-			) => {
-				editorComponentCalls += 1;
-				if (factory === undefined) {
-					// Restore the default editor (fallback / session reset).
-					editorComponentInstalled = false;
-					editorComponentRestores += 1;
-					return;
-				}
-				editorComponentInstalled = true;
-				factory(
-					{
-						requestRender: () => {
-							if (opts.requestRenderThrows) {
-								throw new Error("ghost render pipeline failed");
+			...(opts.composerOnly
+				? {}
+				: {
+						// OMP 18 shape: setEditorComponent exists, getEditorComponent does not.
+						setEditorComponent: (
+							factory:
+								| ((
+										tui: unknown,
+										theme: unknown,
+										kb: unknown,
+								  ) => unknown)
+								| undefined,
+						) => {
+							editorComponentCalls += 1;
+							if (factory === undefined) {
+								// Restore the default editor (fallback / session reset).
+								editorComponentInstalled = false;
+								editorComponentRestores += 1;
+								return;
 							}
+							editorComponentInstalled = true;
+							factory(
+								{
+									requestRender: () => {
+										if (opts.requestRenderThrows) {
+											throw new Error(
+												"ghost render pipeline failed",
+											);
+										}
+									},
+								} as unknown,
+								{
+									borderColor: (s: string) => s,
+									selectList: {},
+								} as unknown,
+								{ matches: () => false } as unknown,
+							);
 						},
-					} as unknown,
-					{ borderColor: (s: string) => s, selectList: {} } as unknown,
-					{ matches: () => false } as unknown,
-				);
-			},
+					}),
 		},
 		sessionManager: { getBranch: () => opts.branch ?? [] },
 	};
@@ -2520,9 +2687,7 @@ function makeOmpFake(opts: {
 		get editorText() {
 			return editorText;
 		},
-		setEditorText: (t: string) => {
-			editorText = t;
-		},
+		setEditorText,
 		get inputHandler() {
 			return inputHandler;
 		},
@@ -2535,6 +2700,22 @@ function makeOmpFake(opts: {
 				if (result?.consume) return;
 			}
 			editor.handleInput(data);
+		},
+		get keyHandlers() {
+			return keyHandlers;
+		},
+		deliverKey: (id: string, raw: string, kind: "press" | "repeat" = "press") => {
+			for (const handler of [...keyHandlers]) {
+				if (handler({ id, raw, kind })) return true;
+			}
+			return false;
+		},
+		deliverRaw: (data: string) => {
+			for (const listener of [...inputListeners]) {
+				const result = listener(data);
+				if (result?.consume) return result;
+			}
+			return undefined;
 		},
 		get unsubInputCalls() {
 			return unsubInputCalls;
@@ -2565,7 +2746,9 @@ function makeOmpFake(opts: {
 
 async function setupOmp(opts: Parameters<typeof makeOmpFake>[0]) {
 	const fake = makeOmpFake(opts);
-	const factory = (await import("./next-prompt.ts")).default;
+	const factory = createNextPromptExtension(
+		opts.composerOnly ? omp19TestAdapter : omp18TestAdapter,
+	);
 	factory(fake.pi);
 	ensureTestEnabled();
 	// Trigger session_start so the controller installs OMP session state.
@@ -3402,6 +3585,9 @@ describe("renderMode config", () => {
 			},
 		});
 		expect(fake.editorComponentInstalled).toBe(true); // install itself succeeded
+		const command = fake.commands.get("autosuggest-reply")!;
+		await command.handler("status", fake.ctx);
+		expect(fake.calls.notifies.at(-1)?.[0]).toContain("render ghost");
 		// The failure surfaces when the suggestion renders (requestGhostRender).
 		await fake.handlers.get("agent_settled")!({}, fake.ctx);
 		expect(fake.editorComponentRestores).toBe(1); // default editor restored
@@ -3412,6 +3598,8 @@ describe("renderMode config", () => {
 		).toBe(true);
 		// P1-1: the fallback must actually render the widget, not silently compute.
 		expect(fake.widgetContent?.[0] ?? "").toContain("fallback suggestion");
+		await command.handler("status", fake.ctx);
+		expect(fake.calls.notifies.at(-1)?.[0]).toContain("render widget");
 		// Guarded: a second settle after the fallback does not re-notify.
 		await fake.handlers.get("agent_settled")!({}, fake.ctx);
 		expect(
@@ -5421,9 +5609,184 @@ describe("enhance key handling (onTerminalInput)", () => {
 		expect(fake.calls.ompComplete).toHaveLength(0);
 		expect(fake.editorText).toBe(draft);
 		expect(fake.calls.notifies).toContainEqual([
-			"next-prompt: enhance skipped: the draft holds a collapsed paste; expand it first",
+			"next-prompt: enhance skipped: the draft holds a collapsed paste or attachment; expand or remove it first",
 			"info",
 		]);
+	});
+
+	test("EN18-pi: Ctrl+Up enhances literal OMP markers in the Pi draft", async () => {
+		const { fake } = await setup({
+			completeResult: textReply("Explain the literal image marker."),
+		});
+		fake.setEditorText("/enhance Explain [Image #1] in this example.");
+		expect(fake.inputHandler!(ENHANCE_KEY)).toEqual({ consume: true });
+		await sleep(0);
+		expect(fake.calls.complete).toHaveLength(1);
+		expect(fake.editorText).toBe("Explain the literal image marker.");
+	});
+
+	test.each(["📷 #1", "🎬 #2", "📄 #3", "img #4", "vid #5", "txt #6"])(
+		"EN18-chip: legacy OMP keeps compact attachment %s",
+		async (chip) => {
+			const { fake } = await setupOmp({});
+			const draft = `Describe ${chip}.`;
+			fake.setEditorText(draft);
+			expect(fake.inputHandler!(ENHANCE_KEY)).toEqual({ consume: true });
+			await sleep(0);
+			expect(fake.calls.ompComplete).toHaveLength(0);
+			expect(fake.editorText).toBe(draft);
+		},
+	);
+
+	test("EN19-omp: the legacy editor enhances ordinary numbered references", async () => {
+		const { fake } = await setupOmp({
+			theme: { symbol: (key) => key === "chip.paste" ? "txt" : "" },
+			completeSimpleResult: textReply("Review the second configuration file."),
+		});
+		fake.setEditorText("/enhance Review config.txt #2 and admintxt #6 before changing them.");
+		expect(fake.inputHandler!(ENHANCE_KEY)).toEqual({ consume: true });
+		await sleep(0);
+		expect(fake.calls.ompComplete).toHaveLength(1);
+		expect(fake.editorText).toBe("Review the second configuration file.");
+	});
+
+	test("EN20-omp: the production attachment probe follows editor focus beside a visible sheet", async () => {
+		const entry = "./omp18/next-prompt.ts";
+		const { default: install }: { default: typeof import("./src/entry-pi.ts").default } =
+			await import(entry);
+		const draft = "/enhance Fix PR #123";
+		const makeEditor = () => Object.assign(Object.create(CustomEditor.prototype), {
+			getText: () => draft,
+			composerChips: () => [],
+			atoms: new Map(),
+		}) as CustomEditor;
+		const composer = makeEditor();
+		const overlayEditor = makeEditor();
+		let focused = overlayEditor;
+		const tui = {
+			getFocused: () => focused,
+			hasOverlay: () => true,
+			overlayStack: [{ component: overlayEditor as object }],
+		};
+		const fake = makeOmpFake({
+			widgetTui: tui,
+			completeSimpleResult: textReply("Fix the regression in PR #123."),
+		});
+		createNextPromptExtension(piTestAdapter);
+		install(fake.pi);
+		ensureTestEnabled();
+		await fake.handlers.get("session_start")!({}, fake.ctx);
+		fake.setEditorText(draft);
+
+		fake.inputHandler!(ENHANCE_KEY);
+		await sleep(0);
+		expect(fake.calls.ompComplete).toHaveLength(0);
+		expect(fake.editorText).toBe(draft);
+
+		tui.overlayStack[0]!.component = {
+			ownsOverlayFocusTarget: (target: object) => target === overlayEditor,
+		};
+		fake.inputHandler!(ENHANCE_KEY);
+		await sleep(0);
+		expect(fake.calls.ompComplete).toHaveLength(0);
+		expect(fake.editorText).toBe(draft);
+
+		focused = composer;
+		fake.inputHandler!(ENHANCE_KEY);
+		await sleep(0);
+		expect(fake.calls.ompComplete).toHaveLength(1);
+		expect(fake.editorText).toBe("Fix the regression in PR #123.");
+	});
+
+	test("EN21-omp: generated text cannot revive OMP 18 draft attachments", async () => {
+		const entry = "./omp18/next-prompt.ts";
+		const { default: install }: { default: typeof import("./src/entry-pi.ts").default } =
+			await import(entry);
+		const editor = Object.assign(Object.create(CustomEditor.prototype), {
+			getText: (): string => fake.editorText,
+			composerChips: () => [],
+			atoms: new Map([["PASTE #1", "Removed private text"]]),
+			pendingImages: [{}],
+		});
+		const fake = makeOmpFake({
+			widgetTui: { getFocused: () => editor, overlayStack: [] },
+			branch: [assistantEntry("Pick an option.")],
+			completeSimpleResults: [
+				textReply("Review PASTE #1.\nReview PR #123."),
+				textReply("Review PASTE #10."),
+				textReply("Inspect [Image #1]."),
+				textReply("Verify [Paste #2, +18 lines]."),
+				textReply("Fix the regression in PR #123."),
+			],
+		});
+		install(fake.pi);
+		ensureTestEnabled();
+		await fake.handlers.get("session_start")!({}, fake.ctx);
+		await fake.handlers.get("agent_end")!({}, fake.ctx);
+		expect(fake.widgetContent?.[0]).toContain("Review PASTE #1.");
+		fake.inputHandler!("\r");
+		expect(fake.editorText).toBe("");
+		expect(fake.widgetContent?.[0]).toContain("Review PR #123.");
+		fake.inputHandler!("\r");
+		expect(fake.editorText).toBe("Review PR #123.");
+
+		const draft = "/enhance fix the regression";
+		fake.setEditorText(draft);
+		for (const count of [2, 3, 4]) {
+			fake.inputHandler!(ENHANCE_KEY);
+			await sleep(0);
+			expect(fake.calls.ompComplete).toHaveLength(count);
+			expect(fake.editorText).toBe(draft);
+		}
+		fake.inputHandler!(ENHANCE_KEY);
+		await sleep(0);
+		expect(fake.calls.ompComplete).toHaveLength(5);
+		expect(fake.editorText).toBe("Fix the regression in PR #123.");
+	});
+
+	test.each([
+		["ordinary reference", "Fix the parser in PR #123.", true, true],
+		["retained attachment", "Review PASTE #1.", true, false],
+		["unknown composer", "Fix the parser in PR #123.", false, false],
+	] as const)("EN22-omp: generated write under nested overlays handles %s", async (_case, reply, knownComposer, applies) => {
+		const entry = "./omp18/next-prompt.ts";
+		const { default: install }: { default: typeof import("./src/entry-pi.ts").default } =
+			await import(entry);
+		const draft = "/enhance fix the parser";
+		const composer = Object.assign(Object.create(CustomEditor.prototype), {
+			getText: (): string => fake.editorText,
+			composerChips: () => [],
+			atoms: new Map([["PASTE #1", "Removed private text"]]),
+		}) as CustomEditor;
+		const overlayEditor = Object.assign(Object.create(CustomEditor.prototype), {
+			getText: () => draft,
+			atoms: new Map(),
+		}) as CustomEditor;
+		const picker = {};
+		let focused: object = composer;
+		const tui = {
+			getFocused: () => focused,
+			overlayStack: [] as Array<{ component: object; preFocus: object | null }>,
+		};
+		let finish!: (result: ReturnType<typeof textReply>) => void;
+		const response = new Promise<ReturnType<typeof textReply>>((resolve) => { finish = resolve; });
+		const fake = makeOmpFake({ widgetTui: tui, completeSimpleResult: response });
+		install(fake.pi);
+		ensureTestEnabled();
+		await fake.handlers.get("session_start")!({}, fake.ctx);
+		fake.setEditorText(draft);
+		fake.inputHandler!(ENHANCE_KEY);
+		await sleep(0);
+		expect(fake.calls.ompComplete).toHaveLength(1);
+
+		tui.overlayStack.push(
+			{ component: picker, preFocus: knownComposer ? composer : null },
+			{ component: { ownsOverlayFocusTarget: (target: object) => target === overlayEditor }, preFocus: picker },
+		);
+		focused = overlayEditor;
+		finish(textReply(reply));
+		await sleep(0);
+		expect(fake.editorText).toBe(applies ? reply : draft);
 	});
 });
 
@@ -6002,8 +6365,758 @@ describe("enhance key encoding under enhanced keyboard protocols", () => {
 });
 
 // ---------------------------------------------------------------------------
-// Manual trigger (suggestKey + autoSuggest:false) — quota-saving mode
+// Host adapters use their host's own key and width functions (design A)
 // ---------------------------------------------------------------------------
+
+describe("host adapter oracles", () => {
+	test.each([
+		["./src/entry-pi.ts", "agent_settled", false],
+		["./pi/next-prompt.ts", "agent_settled", false],
+		["./omp18/next-prompt.ts", "agent_end", true],
+	] as const)("%s uses its pinned runtime's matcher and display measurements", async (specifier, event, omp) => {
+		const originalOverride = process.env.PI_TUI_RAW_BACKSPACE_IS_CTRL;
+		const originalWindowsTerminal = process.env.WT_SESSION;
+		delete process.env.WT_SESSION;
+		process.env.PI_TUI_RAW_BACKSPACE_IS_CTRL = "1";
+		try {
+			const entry: {
+				default: (pi: ReturnType<typeof makeFake>["pi"]) => void;
+				overlayGhost: (lines: string[], ghost: string, width: number) => string[];
+			} = await import(specifier);
+			const hostTui = omp ? omp17Tui : { CURSOR_MARKER, visibleWidth, matchesKey };
+			const cap = 40;
+			const prefix = "A".repeat(37) + "　B";
+			const result = textReply(prefix + "C");
+			const branch = [userEntry("q"), assistantEntry("Pick an option.")];
+			const fake = omp
+				? makeOmpFake({ branch, completeSimpleResult: result })
+				: makeFake({ branch, completeResult: result });
+			const completions = "ompComplete" in fake.calls ? fake.calls.ompComplete : fake.calls.complete;
+			writeFile(tmpHome, "next-prompt.json", JSON.stringify({
+				enabled: true,
+				enhanceKey: "ctrl+backspace",
+				maxSuggestionChars: cap,
+			}));
+			if (omp) createNextPromptExtension(piTestAdapter);
+			entry.default(fake.pi);
+			await fake.handlers.get("session_start")!({}, fake.ctx);
+
+			expect(hostTui.visibleWidth(prefix + "C")).toBe(cap + 1);
+			await fake.handlers.get(event)!({}, fake.ctx);
+			expect(fake.widgetContent?.[0]).toContain(prefix);
+			fake.deliverInput("\r");
+			expect(fake.editorText).toBe(prefix);
+			expect(hostTui.visibleWidth(fake.editorText)).toBe(cap);
+			expect(completions).toHaveLength(1);
+
+			const marker = hostTui.CURSOR_MARKER;
+			const cursorRow = marker + "\x1b[7m \x1b[0m" + " ".repeat(cap);
+			const ghostRow = entry.overlayGhost([cursorRow], prefix + "C", cap + 1)[0]!;
+			expect(ghostRow).toContain(marker);
+			expect(ghostRow).toContain(prefix);
+			// The host removes its cursor marker before writing the row to the terminal.
+			expect(hostTui.visibleWidth(ghostRow.replace(marker, ""))).toBe(cap + 1);
+
+			if (omp) {
+				expect(omp17Tui.matchesKey("\x08", "ctrl+backspace")).toBe(true);
+				fake.setEditorText("/enhance draft");
+				fake.deliverInput("\x08");
+				await sleep(0);
+				expect(completions).toHaveLength(2);
+				delete process.env.PI_TUI_RAW_BACKSPACE_IS_CTRL;
+			}
+
+			expect(hostTui.matchesKey("\x08", "ctrl+backspace")).toBe(false);
+			fake.setEditorText("draft");
+			fake.editor.setText("draft");
+			fake.deliverInput("\x08");
+			await sleep(0);
+			expect(fake.editor.getText()).toBe("draf");
+			expect(completions).toHaveLength(omp ? 2 : 1);
+		} finally {
+			if (originalOverride === undefined) delete process.env.PI_TUI_RAW_BACKSPACE_IS_CTRL;
+			else process.env.PI_TUI_RAW_BACKSPACE_IS_CTRL = originalOverride;
+			if (originalWindowsTerminal === undefined) delete process.env.WT_SESSION;
+			else process.env.WT_SESSION = originalWindowsTerminal;
+		}
+	});
+});
+
+describe("OMP 19 composer input surface", () => {
+	test.each([
+		["\x1b", "escape"],
+		["\x1b[D", "left"],
+		["\x1bOD", "left"],
+		["\x1b[27u", "escape"],
+		["\x1b[27;1:1u", "escape"],
+		["\x1b[27;1:2u", "escape"],
+		["\x1b[27;1:3u", undefined],
+		["\x1b[27;65:1u", "escape"],
+		["\x1b[27;129:2u", "escape"],
+		["\x1b[27;193:3u", undefined],
+		["\x1b[27;1;27~", "escape"],
+		["\x1b[57417u", "left"],
+		["\x1b[57417;1:1u", "left"],
+		["\x1b[57417;1:2u", "left"],
+		["\x1b[57417;1:3u", undefined],
+		["\x1b[57417;193:2u", "left"],
+		["\x1b[57417;65:3u", undefined],
+		["\x1b[1;193:2D", "left"],
+		["\x1b[1;129:3D", undefined],
+		["\x1b[1;5D", undefined],
+		["\x1b[27;3u", undefined],
+		["\x1b[57418u", undefined],
+	] as const)("OMP 19 preempted key identity for %j", (raw, key) => {
+		expect(omp19PreemptedKey(raw)).toBe(key);
+	});
+
+	test.each([
+		["CR", "\r", true, "A"],
+		["LF", "\n", false, ""],
+	] as const)("C1: composer %s respects the return binding without swallowing a newline", async (_label, raw, consumed, draft) => {
+		const decoderSpecifier = "omp19-test-tui/driver/input/keys";
+		const { decodeKey }: {
+			decodeKey(raw: string, ctx: { kitty: boolean; backspaceIsCtrl: boolean }): { id: string; raw: string } | null;
+		} = await import(decoderSpecifier);
+		const key = decodeKey(raw, { kitty: false, backspaceIsCtrl: false })!;
+		expect(key.id).toBe("enter");
+		writeFile(tmpHome, "next-prompt.json", JSON.stringify({
+			enabled: true,
+			acceptKey: "return",
+		}));
+		const { fake } = await setupOmp({
+			branch: [userEntry("q"), assistantEntry("pick A or B?")],
+			composerOnly: true,
+			completeSimpleResults: [
+				{
+					content: [{ type: "text" as const, text: "A" }],
+					stopReason: "stop",
+				},
+			],
+		});
+		expect(fake.keyHandlers).toHaveLength(1);
+		await fake.handlers.get("agent_end")!({}, fake.ctx);
+		expect(fake.widgetContent?.[0]).toContain("A");
+		expect(fake.deliverKey(key.id, key.raw)).toBe(consumed);
+		expect(fake.editorText).toBe(draft);
+		expect(fake.widgetContent).toBeUndefined();
+	});
+
+	test("C2: composer right-arrow cycles the batch and release events are ignored", async () => {
+		const { fake } = await setupOmp({
+			branch: [userEntry("q"), assistantEntry("pick A or B?")],
+			composerOnly: true,
+			completeSimpleResults: [
+				{
+					content: [{ type: "text" as const, text: "A\nB" }],
+					stopReason: "stop",
+				},
+			],
+		});
+		await fake.handlers.get("agent_end")!({}, fake.ctx);
+		expect(fake.widgetContent?.[0]).toContain("A");
+		expect(fake.deliverKey("right", "\x1b[57418u")).toBe(true);
+		expect(fake.widgetContent?.[0]).toContain("B");
+		// A key release must not dismiss or consume.
+		const handler = fake.keyHandlers[0]!;
+		expect(handler({ id: "right", raw: "\x1b[57418;1:3u", kind: "release" })).toBe(
+			false,
+		);
+		expect(fake.widgetContent?.[0]).toContain("B");
+	});
+
+	test("C2b: the raw observer claims host-preempted Left while the composer has focus, and yields after another view takes a key", async () => {
+		const { fake } = await setupOmp({
+			branch: [userEntry("q"), assistantEntry("pick A or B?")],
+			composerOnly: true,
+			completeSimpleResults: [
+				{
+					content: [{ type: "text" as const, text: "A\nB" }],
+					stopReason: "stop",
+				},
+			],
+		});
+		await fake.handlers.get("agent_end")!({}, fake.ctx);
+		// Raw Left with the composer focused cycles (the host would otherwise
+		// consume it on an empty draft).
+		expect(fake.deliverRaw("\x1b[D")).toEqual({ consume: true });
+		expect(fake.widgetContent?.[0]).toContain("B");
+		expect(fake.deliverRaw("\x1bOD")).toEqual({ consume: true });
+		expect(fake.widgetContent?.[0]).toContain("A");
+		expect(fake.deliverRaw("\x1b[57417;193:3u")).toBeUndefined();
+		expect(fake.widgetContent?.[0]).toContain("A");
+		expect(fake.deliverRaw("\x1b[57417u")).toEqual({ consume: true });
+		expect(fake.widgetContent?.[0]).toContain("B");
+		expect(fake.deliverRaw("\x1b[1;193:2D")).toEqual({ consume: true });
+		expect(fake.widgetContent?.[0]).toContain("A");
+		// A host chord the composer never sees (e.g. opening an overlay) ends
+		// command consumption through the raw hook.
+		expect(fake.deliverRaw("\x1bM")).toBe(undefined);
+		expect(fake.deliverRaw("\x1b[D")).toBe(undefined);
+		expect(fake.widgetContent?.[0]).toContain("A");
+	});
+
+	test("C2c: Alt punctuation cycles through composer ids and cannot replay as Left", async () => {
+		writeFile(tmpHome, "next-prompt.json", JSON.stringify({
+			enabled: true,
+			acceptKey: "left",
+		}));
+		const { fake } = await setupOmp({
+			branch: [assistantEntry("Pick an option.")],
+			composerOnly: true,
+			completeSimpleResult: textReply("Alpha\nBeta"),
+		});
+		await fake.handlers.get("agent_end")!({}, fake.ctx);
+		for (const [id, raw, selected] of [
+			["alt+,", "\x1b,", "Beta"],
+			["alt+.", "\x1b.", "Alpha"],
+			["alt+<", "\x1b<", "Beta"],
+			["alt+>", "\x1b>", "Alpha"],
+			["alt+shift+,", "\x1b[44:60;4u", "Beta"],
+			["alt+shift+.", "\x1b[46:62;4u", "Alpha"],
+		] as const) {
+			expect(fake.deliverRaw(raw)).toBeUndefined();
+			expect(fake.deliverKey(id, raw)).toBe(true);
+			expect(fake.editorText).toBe("");
+			expect(fake.widgetContent?.[0]).toContain(selected);
+		}
+		expect(fake.deliverRaw("\x1b[1;5D")).toBeUndefined();
+		expect(fake.editorText).toBe("");
+		expect(fake.widgetContent?.[0]).toContain("Alpha");
+	});
+
+	test.each(["ghost", "both"] as const)("C3: %s mode reports the active widget fallback", async (renderMode) => {
+		writeFileSync(
+			join(process.env.PI_CODING_AGENT_DIR!, "next-prompt.json"),
+			JSON.stringify({ enabled: true, renderMode }),
+		);
+		const { fake } = await setupOmp({
+			branch: [userEntry("q"), assistantEntry("pick A or B?")],
+			composerOnly: true,
+			completeSimpleResults: [
+				{
+					content: [{ type: "text" as const, text: "A" }],
+					stopReason: "stop",
+				},
+			],
+		});
+		expect(
+			fake.calls.notifies.some(
+				([message]) => message.includes("ghost mode is unavailable"),
+			),
+		).toBe(true);
+		await fake.handlers.get("agent_end")!({}, fake.ctx);
+		expect(fake.widgetContent?.[0]).toContain("A");
+		const command = fake.commands.get("autosuggest-reply")!;
+		await command.handler("status", fake.ctx);
+		expect(fake.calls.notifies.at(-1)?.[0]).toContain("render widget");
+		await command.handler("off", fake.ctx);
+		await command.handler("status", fake.ctx);
+		expect(fake.calls.notifies.at(-1)?.[0]).toContain(`render ${renderMode}`);
+	});
+
+	test("C4: bracketed paste dismisses a suggestion only after the draft changes", async () => {
+		const { fake } = await setupOmp({
+			branch: [userEntry("q"), assistantEntry("pick A or B?")],
+			composerOnly: true,
+			completeSimpleResults: [
+				{
+					content: [{ type: "text" as const, text: "A" }],
+					stopReason: "stop",
+				},
+			],
+		});
+		await fake.handlers.get("agent_end")!({}, fake.ctx);
+		expect(fake.widgetContent?.[0]).toContain("A");
+		expect(fake.deliverRaw("\x1b[200~pasted\x1b[201~")).toBe(undefined);
+		await sleep(0);
+		expect(fake.widgetContent?.[0]).toContain("A");
+		fake.setEditorText("pasted");
+		await sleep(0);
+		expect(fake.widgetContent).toBeUndefined();
+	});
+
+	test.each(["pending", "completed"] as const)("C4b: bracketed paste clears a %s enhancement after editing", async (phase) => {
+		let finish!: (result: ReturnType<typeof textReply>) => void;
+		const response = new Promise<ReturnType<typeof textReply>>((resolve) => { finish = resolve; });
+		const rewrite = textReply("Explain the parser.");
+		const { fake } = await setupOmp({
+			composerOnly: true,
+			completeSimpleResult: phase === "pending" ? response : rewrite,
+		});
+		const original = "/enhance explain parser";
+		fake.setEditorText(original);
+		expect(fake.deliverKey("ctrl+up", ENHANCE_KEY)).toBe(true);
+		const beforePaste = phase === "pending" ? original : "Explain the parser.";
+		const pastedDraft = beforePaste + " Include examples.";
+		try {
+			await sleep(0);
+			const signal = fake.calls.ompComplete[0]?.signal;
+			expect(fake.editorText).toBe(beforePaste);
+			expect(fake.widgetContent?.[0]).toContain(
+				phase === "pending" ? "enhancing" : "Esc to revert",
+			);
+			expect(fake.deliverRaw("\x1b[200~ Include examples.\x1b[201~")).toBeUndefined();
+			const beforeInsertion = fake.widgetContent;
+			await sleep(0);
+			expect(fake.widgetContent).toEqual(beforeInsertion);
+			if (phase === "pending") expect(signal?.aborted).toBe(false);
+			fake.setEditorText(pastedDraft);
+			await sleep(0);
+			expect(fake.widgetContent).toBeUndefined();
+			if (phase === "pending") expect(signal?.aborted).toBe(true);
+		} finally {
+			finish(rewrite);
+		}
+		await sleep(0);
+		expect(fake.editorText).toBe(pastedDraft);
+	});
+
+	test("C5: host-normalized config ids accept on the canonical id", async () => {
+		writeFileSync(
+			join(process.env.PI_CODING_AGENT_DIR!, "next-prompt.json"),
+			JSON.stringify({ enabled: true, acceptKey: "pageup" }),
+		);
+		const { fake } = await setupOmp({
+			branch: [userEntry("q"), assistantEntry("pick A or B?")],
+			composerOnly: true,
+			completeSimpleResults: [
+				{
+					content: [{ type: "text" as const, text: "A" }],
+					stopReason: "stop",
+				},
+			],
+		});
+		await fake.handlers.get("agent_end")!({}, fake.ctx);
+		expect(fake.widgetContent?.[0]).toContain("A");
+		expect(fake.deliverKey("pageUp", "\x1b[5~")).toBe(true);
+		expect(fake.editorText).toBe("A");
+	});
+
+	test.each([
+		["composer", "\x1b"],
+		["raw legacy", "\x1b"],
+		["raw Kitty press", "\x1b[27u"],
+		["raw Kitty repeat", "\x1b[27;1:2u"],
+		["raw Kitty lock bits", "\x1b[27;193:2u"],
+	] as const)("C6: %s Escape honors the revert boundary", async (path, raw) => {
+		const { fake } = await setupOmp({
+			composerOnly: true,
+			completeSimpleResults: [
+				{
+					content: [{ type: "text" as const, text: "enhance" }],
+					stopReason: "stop",
+				},
+				{
+					content: [{ type: "text" as const, text: "Fix the parser bug." }],
+					stopReason: "stop",
+				},
+			],
+		});
+		fake.setEditorText("fix teh parser bug");
+		expect(fake.deliverKey("ctrl+up", "\x1b[1;5A")).toBe(true);
+		await sleep(30);
+		expect(fake.editorText).toBe("Fix the parser bug.");
+		if (path === "composer") {
+			expect(fake.deliverKey("escape", raw)).toBe(true);
+		} else {
+			expect(fake.deliverRaw("\x1b[27;1:3u")).toBeUndefined();
+			expect(fake.editorText).toBe("Fix the parser bug.");
+			expect(fake.deliverRaw(raw)).toEqual({ consume: true });
+		}
+		expect(fake.editorText).toBe("fix teh parser bug");
+	});
+
+	test("C7: return and tab aliases cannot take submit or autocomplete", async () => {
+		writeFile(tmpHome, "next-prompt.json", JSON.stringify({
+			enabled: true,
+			acceptKey: " TAB ",
+			enhanceKey: " Return ",
+			suggestKey: "return",
+			autoSuggest: false,
+		}));
+		const { fake } = await setupOmp({ composerOnly: true });
+		expect(fake.deliverKey("enter", "\r")).toBe(false);
+		fake.setEditorText("draft");
+		expect(fake.deliverKey("enter", "\r")).toBe(false);
+		await sleep(0);
+		expect(fake.calls.ompComplete).toHaveLength(0);
+		expect(fake.editorText).toBe("draft");
+		expect(loadConfig(tmpHome)).toEqual({ enabled: true, autoSuggest: false });
+	});
+
+	test("C8: Ctrl+Up preserves legacy markers and themed OMP 19 chips", async () => {
+		const { fake } = await setupOmp({ composerOnly: true });
+		for (const label of [
+			"📄", "📷", "🎬", "txt", "img", "vid", "", "", "",
+			"Pasted text", "Old theme image", "Video clip!",
+			"[Paste #2, +30 lines]", "[Image #2]", "[Video #2]",
+		]) {
+			const chip = label.startsWith("[") ? label : `${label} #2`;
+			for (const command of ["", "/enhance "]) {
+				const draft = `${command}Review this: ${chip}`;
+				fake.setEditorText(draft);
+				expect(fake.deliverKey("ctrl+up", "\x1b[1;5A")).toBe(true);
+				await sleep(0);
+				expect(fake.calls.ompComplete).toHaveLength(0);
+				expect(fake.editorText).toBe(draft);
+			}
+		}
+	});
+
+	test("C8b: a numbered reference in the original draft explains the enhancement skip", async () => {
+		const { fake } = await setupOmp({ composerOnly: true });
+		const draft = "/enhance Fix the regression in PR #123.";
+		fake.setEditorText(draft);
+		expect(fake.deliverKey("ctrl+up", ENHANCE_KEY)).toBe(true);
+		await sleep(0);
+		expect(fake.calls.notifies.at(-1)?.[0]).toContain(
+			"enhance skipped: the draft contains a numbered reference that may be an attachment",
+		);
+		expect(fake.calls.ompComplete).toHaveLength(0);
+		expect(fake.editorText).toBe(draft);
+	});
+
+	test("C8c: a numbered reference in a fresh rewrite leaves the draft intact", async () => {
+		const draft = "/enhance fix that regression";
+		const { fake } = await setupOmp({
+			composerOnly: true,
+			completeSimpleResult: textReply("Fix the regression using 📄 #1."),
+		});
+		fake.setEditorText(draft);
+		expect(fake.deliverKey("ctrl+up", ENHANCE_KEY)).toBe(true);
+		await sleep(0);
+		expect(fake.calls.ompComplete).toHaveLength(1);
+		expect(fake.editorText).toBe(draft);
+		expect(fake.calls.notifies.at(-1)?.[0]).toContain("numbered reference that may be an attachment");
+	});
+
+	test("C8d: a blocked mode is discarded and skipped when replaying cached modes", async () => {
+		const { fake } = await setupOmp({
+			composerOnly: true,
+			completeSimpleResults: [
+				textReply("enhance"),
+				textReply("Fix the regression."),
+				textReply("Fix the regression in PR #123."),
+				textReply("Track down the regression and add a test."),
+			],
+		});
+		const original = "fix that regression";
+		fake.setEditorText(original);
+		for (const [draft, calls] of [
+			["Fix the regression.", 2],
+			["Fix the regression.", 3],
+			["Track down the regression and add a test.", 4],
+			[original, 4],
+			["Fix the regression.", 4],
+			["Track down the regression and add a test.", 4],
+		] as const) {
+			expect(fake.deliverKey("ctrl+up", ENHANCE_KEY)).toBe(true);
+			await sleep(0);
+			expect(fake.editorText).toBe(draft);
+			expect(fake.calls.ompComplete).toHaveLength(calls);
+		}
+		expect(fake.calls.notifies.at(-1)?.[0]).toContain("numbered reference that may be an attachment");
+	});
+
+	test("C8e: accepting a numbered suggestion keeps the composer draft empty", async () => {
+		const { fake } = await setupOmp({
+			branch: [assistantEntry("Pick an option.")],
+			composerOnly: true,
+			completeSimpleResult: textReply("Review 📄 #1."),
+		});
+		await fake.handlers.get("agent_end")!({}, fake.ctx);
+		expect(fake.widgetContent?.[0]).toContain("Review 📄 #1.");
+		expect(fake.deliverKey("enter", "\r")).toBe(true);
+		expect(fake.editorText).toBe("");
+		expect(fake.widgetContent).toBeUndefined();
+		expect(fake.calls.notifies.at(-1)?.[0]).toContain("numbered reference that may be an attachment");
+	});
+
+	test("C8f: a refused first rewrite keeps automatic cycling available", async () => {
+		const { fake } = await setupOmp({
+			composerOnly: true,
+			completeSimpleResults: [
+				textReply("enhance"),
+				textReply("Review 📄 #1."),
+				textReply("Inspect 📷 #2."),
+				textReply("Explain the parser and its inputs."),
+			],
+		});
+		fake.setEditorText("explain parser");
+		expect(fake.deliverKey("ctrl+up", ENHANCE_KEY)).toBe(true);
+		await sleep(0);
+		expect(fake.editorText).toBe("explain parser");
+		expect(fake.calls.ompComplete).toHaveLength(2);
+		expect(fake.widgetContent?.[0]).toContain("↑ enhance: rewrite refused");
+		expect(fake.widgetContent?.[0]).toContain("next mode");
+		expect(fake.deliverKey("ctrl+up", ENHANCE_KEY)).toBe(true);
+		await sleep(0);
+		expect(fake.editorText).toBe("explain parser");
+		expect(fake.calls.ompComplete).toHaveLength(3);
+		expect(fake.widgetContent?.[0]).toContain("↑ reframe: rewrite refused");
+		expect(fake.deliverKey("ctrl+up", ENHANCE_KEY)).toBe(true);
+		await sleep(0);
+		expect(fake.editorText).toBe("Explain the parser and its inputs.");
+		expect(fake.calls.ompComplete).toHaveLength(4);
+		expect(fake.widgetContent?.[0]).toContain("↑ sharpened");
+	});
+
+	test("C8g: refusing a suggestion leaves the other candidates available", async () => {
+		const { fake } = await setupOmp({
+			branch: [assistantEntry("Pick an option.")],
+			composerOnly: true,
+			completeSimpleResult: textReply("Explain the parser.\nReview 📄 #1.\nShow an example."),
+		});
+		await fake.handlers.get("agent_end")!({}, fake.ctx);
+		expect(fake.deliverKey("right", "\x1b[C")).toBe(true);
+		expect(fake.widgetContent?.[0]).toContain("Review 📄 #1.");
+		expect(fake.deliverKey("enter", "\r")).toBe(true);
+		expect(fake.editorText).toBe("");
+		expect(fake.widgetContent?.[0]).toContain("Show an example.");
+		expect(fake.deliverKey("right", "\x1b[C")).toBe(true);
+		expect(fake.widgetContent?.[0]).toContain("Explain the parser.");
+		expect(fake.deliverKey("enter", "\r")).toBe(true);
+		expect(fake.editorText).toBe("Explain the parser.");
+		expect(fake.calls.ompComplete).toHaveLength(1);
+	});
+
+	test.each([
+		["escape", "\x1b"],
+		["ctrl+up", ENHANCE_KEY],
+	])("C8h: a refused final mode still offers restoration with %s", async (key, raw) => {
+		const original = "fix parser";
+		const enhanced = "Fix the parser regression.";
+		const { fake } = await setupOmp({
+			composerOnly: true,
+			completeSimpleResults: [
+				textReply("enhance"),
+				textReply(enhanced),
+				textReply("Review 📄 #1."),
+				textReply("Inspect 📷 #2."),
+			],
+		});
+		fake.setEditorText(original);
+		fake.deliverKey("ctrl+up", ENHANCE_KEY);
+		await sleep(0);
+		fake.deliverKey("ctrl+up", ENHANCE_KEY);
+		await sleep(0);
+		expect(fake.widgetContent?.[0]).toContain("next mode");
+		expect(fake.widgetContent?.[0]).toContain("Esc to revert");
+		fake.deliverKey("ctrl+up", ENHANCE_KEY);
+		await sleep(0);
+		expect(fake.editorText).toBe(enhanced);
+		expect(fake.widgetContent?.[0]).toContain("↑ sharpen: rewrite refused");
+		expect(fake.widgetContent?.[0]).toContain("to restore original");
+		expect(fake.widgetContent?.[0]).toContain("Esc to revert");
+		expect(fake.deliverKey(key, raw)).toBe(true);
+		expect(fake.editorText).toBe(original);
+		expect(fake.calls.ompComplete).toHaveLength(4);
+	});
+
+	test.each([
+		["legacy Escape", "\x1b"],
+		["encoded Escape press", "\x1b[27;1:1u"],
+		["encoded Escape repeat", "\x1b[27;1:2u"],
+
+	] as const)("C9: host-preempted %s dismisses a suggestion and passes through", async (_key, raw) => {
+		writeFile(tmpHome, "next-prompt.json", JSON.stringify({
+			enabled: true,
+			acceptKey: "escape",
+			suggestKey: "escape",
+			enhanceEnabled: false,
+		}));
+		const { fake } = await setupOmp({
+			branch: [assistantEntry("Pick an option.")],
+			composerOnly: true,
+		});
+		await fake.handlers.get("agent_end")!({}, fake.ctx);
+		expect(fake.widgetContent).toBeDefined();
+		expect(fake.deliverRaw("\x1b[57417;1:3u")).toBeUndefined();
+		expect(fake.widgetContent).toBeDefined();
+		expect(fake.deliverRaw(raw)).toBeUndefined();
+		await Promise.resolve();
+		expect(fake.widgetContent).toBeUndefined();
+		expect(fake.editorText).toBe("");
+		await sleep(0);
+		expect(fake.calls.ompComplete).toHaveLength(1);
+	});
+
+	test.each(["\x1b", "\x1b[27u"])("C9b: composer Escape accepts before the raw fallback for %j", async (raw) => {
+		writeFile(tmpHome, "next-prompt.json", JSON.stringify({
+			enabled: true,
+			acceptKey: "escape",
+			suggestKey: "escape",
+		}));
+		const { fake } = await setupOmp({
+			branch: [assistantEntry("Pick an option.")],
+			composerOnly: true,
+			completeSimpleResult: textReply("Accept this."),
+		});
+		await fake.handlers.get("agent_end")!({}, fake.ctx);
+		expect(fake.widgetContent?.[0]).toContain("Accept this.");
+		expect(fake.deliverRaw(raw)).toBeUndefined();
+		expect(fake.deliverKey("escape", raw)).toBe(true);
+		await sleep(0);
+		expect(fake.editorText).toBe("Accept this.");
+		expect(fake.widgetContent).toBeUndefined();
+		expect(fake.calls.ompComplete).toHaveLength(1);
+	});
+
+	test.each([
+		["enter", "\r"],
+		["right", "\x1b[C"],
+	] as const)("C9c: host-preempted Escape dismisses before batched %s", async (id, raw) => {
+		const { fake } = await setupOmp({
+			branch: [assistantEntry("Pick an option.")],
+			composerOnly: true,
+			completeSimpleResult: textReply("First option.\nSecond option."),
+		});
+		await fake.handlers.get("agent_end")!({}, fake.ctx);
+		expect(fake.widgetContent?.[0]).toContain("First option.");
+		expect(fake.deliverRaw("\x1b[27u")).toBeUndefined();
+		expect(fake.deliverRaw(raw)).toBeUndefined();
+		expect(fake.deliverKey(id, raw)).toBe(false);
+		expect(fake.editorText).toBe("");
+		expect(fake.widgetContent).toBeUndefined();
+		expect(fake.calls.ompComplete).toHaveLength(1);
+	});
+
+	test.each(["suggestion", "enhancement"] as const)("C10: host-preempted Escape aborts a pending %s", async (kind) => {
+		let finish!: (result: ReturnType<typeof textReply>) => void;
+		const response = new Promise<ReturnType<typeof textReply>>((resolve) => { finish = resolve; });
+		const { fake } = await setupOmp({
+			branch: [assistantEntry("Pick an option.")],
+			composerOnly: true,
+			completeSimpleResult: response,
+		});
+		const draft = kind === "enhancement" ? "/enhance original draft" : "";
+		fake.setEditorText(draft);
+		const settled = kind === "suggestion" ? fake.handlers.get("agent_end")!({}, fake.ctx) : undefined;
+		if (kind === "enhancement") {
+			expect(fake.deliverKey("ctrl+up", ENHANCE_KEY)).toBe(true);
+		}
+		try {
+			await sleep(0);
+			const signal = fake.calls.ompComplete[0]?.signal;
+			expect(signal?.aborted).toBe(false);
+			expect(fake.deliverRaw("\x1b[27u")).toBeUndefined();
+			if (kind === "enhancement") {
+				expect(fake.deliverRaw("\x1b[D")).toBeUndefined();
+				expect(fake.deliverKey("left", "\x1b[D")).toBe(false);
+			} else {
+				await Promise.resolve();
+			}
+			expect(signal?.aborted).toBe(true);
+		} finally {
+			finish(textReply("Late model reply."));
+			await settled;
+		}
+		await sleep(0);
+		expect(fake.editorText).toBe(draft);
+		expect(fake.widgetContent).toBeUndefined();
+	});
+
+	test.each([
+		["backspace", "\x7f", "\x1b[127;1:2u"],
+		["delete", "\x1b[3~", "\x1b[3;1:2~"],
+		["shift+backspace", "\x1b[127;2u", "\x1b[127;2:2u"],
+		["shift+delete", "\x1b[3;2~", "\x1b[3;2:2~"],
+		["ctrl+backspace", "\x08", "\x1b[127;5:2u"],
+		["ctrl+delete", "\x1b[3;5~", "\x1b[3;5:2~"],
+		["ctrl+u", "\x15", "\x1b[117;5:2u"],
+		["ctrl+k", "\x0b", "\x1b[107;5:2u"],
+		["escape", "\x7f", undefined],
+	] as const)("C11: composer delete-to-empty followed by %s", async (lastKey, press, repeat) => {
+		vi.useFakeTimers();
+		const { fake } = await setupOmp({
+			branch: [assistantEntry("Pick an option.")],
+			composerOnly: true,
+			completeSimpleResult: textReply("A"),
+		});
+		await fake.handlers.get("agent_end")!({}, fake.ctx);
+		expect(fake.deliverKey("enter", "\r")).toBe(true);
+		expect(fake.editorText).toBe("A");
+		expect(fake.deliverKey(lastKey === "escape" ? "backspace" : lastKey, press)).toBe(false);
+		fake.setEditorText("");
+		if (repeat) expect(fake.deliverKey(lastKey, repeat, "repeat")).toBe(false);
+		vi.advanceTimersByTime(50);
+		if (repeat) expect(fake.deliverKey(lastKey, repeat, "repeat")).toBe(false);
+		else {
+			expect(fake.deliverRaw("\x1b")).toBeUndefined();
+			expect(fake.deliverRaw("\x7f")).toBeUndefined();
+			expect(fake.deliverKey("backspace", "\x7f", "repeat")).toBe(false);
+		}
+		vi.advanceTimersByTime(2500);
+		if (repeat) {
+			expect(fake.widgetContent?.[0]).toContain("A");
+			expect(fake.deliverKey(lastKey, repeat, "repeat")).toBe(false);
+			expect(fake.widgetContent?.[0]).toContain("A");
+			expect(fake.deliverKey(lastKey, press)).toBe(false);
+		}
+		expect(fake.widgetContent).toBeUndefined();
+		expect(fake.calls.ompComplete).toHaveLength(1);
+	});
+
+	test("C11b: the production OMP adapter follows a live F8 delete binding", async () => {
+		try {
+			vi.useFakeTimers();
+			omp19Keymap.setWidgetKeymap({ "editor.deleteCharBackward": ["f8"] });
+			const { fake } = await setupOmp({
+				branch: [assistantEntry("Pick an option.")],
+				composerOnly: true,
+				completeSimpleResult: textReply("A"),
+			});
+			await fake.handlers.get("agent_end")!({}, fake.ctx);
+			expect(fake.deliverKey("enter", "\r")).toBe(true);
+			expect(fake.editorText).toBe("A");
+
+			expect(fake.deliverKey("f8", "\x1b[19~")).toBe(false);
+			expect(omp19Keymap.widgetKeyBound("f8", "editor.deleteCharBackward")).toBe(true);
+			fake.setEditorText(fake.editorText.slice(0, -1));
+			expect(fake.deliverKey("f8", "\x1b[19;1:2~", "repeat")).toBe(false);
+			vi.advanceTimersByTime(2500);
+			expect(fake.widgetContent?.[0]).toContain("A");
+
+			expect(fake.deliverKey("f8", "\x1b[19;1:2~", "repeat")).toBe(false);
+			expect(fake.widgetContent?.[0]).toContain("A");
+			omp19Keymap.setWidgetKeymap();
+			expect(fake.deliverKey("f8", "\x1b[19;1:2~", "repeat")).toBe(false);
+			expect(fake.widgetContent).toBeUndefined();
+			expect(fake.calls.ompComplete).toHaveLength(1);
+		} finally {
+			omp19Keymap.setWidgetKeymap();
+		}
+	});
+
+	test.each([
+		["ctrl+b", "\x02"],
+		["ctrl+shift+b", "\x1b[98;6u"],
+	] as const)("C11c: field motion wins over an overlapping delete binding for %s", async (key, raw) => {
+		try {
+			vi.useFakeTimers();
+			omp19Keymap.setWidgetKeymap({ "editor.deleteCharForward": [key] });
+			const { fake } = await setupOmp({
+				branch: [assistantEntry("Pick an option.")],
+				composerOnly: true,
+				completeSimpleResult: textReply("A"),
+			});
+			await fake.handlers.get("agent_end")!({}, fake.ctx);
+			expect(fake.deliverKey("enter", "\r")).toBe(true);
+			expect(fake.deliverKey("backspace", "\x7f")).toBe(false);
+			fake.setEditorText("");
+			expect(fake.deliverKey(key, raw)).toBe(false);
+			vi.advanceTimersByTime(2500);
+			expect(fake.widgetContent).toBeUndefined();
+			await fake.handlers.get("agent_end")!({}, fake.ctx);
+			expect(fake.widgetContent?.[0]).toContain("A");
+			expect(fake.deliverKey(key, raw, "repeat")).toBe(false);
+			expect(fake.widgetContent).toBeUndefined();
+		} finally {
+			omp19Keymap.setWidgetKeymap();
+		}
+	});
+});
 
 describe("manual trigger (suggestKey + autoSuggest)", () => {
 	const CTRL_DOWN = "\x1b[1;5B"; // ctrl+down, xterm modified-arrow form
