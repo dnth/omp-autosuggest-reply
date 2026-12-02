@@ -1116,7 +1116,8 @@ function makeInputHandler(state, enhance, recordGlobalInput = true) {
     const pressed = (configured) => {
       if (observeEscape)
         return false;
-      return keyId !== undefined ? canonicalKey(configured) === keyId : currentHost().matchesKey?.(data, configured) === true || matchesAcceptKeyRaw(data, configured);
+      return keyId !== undefined ? !(keyId === "enter" && data === `
+`) && canonicalKey(configured) === keyId : currentHost().matchesKey?.(data, configured) === true || matchesAcceptKeyRaw(data, configured);
     };
     const isEscape = keyId !== undefined ? keyId === "escape" : data === "\x1B";
     const isPrevious = keyId !== undefined ? keyId === "left" || keyId === "alt+<" || keyId === "alt+," || keyId === "alt+shift+," || keyId === "alt+shift+<" : isLeftArrow(data);

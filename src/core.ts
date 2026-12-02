@@ -2018,7 +2018,7 @@ function makeInputHandler(
 		const pressed = (configured: string): boolean => {
 			if (observeEscape) return false;
 			return keyId !== undefined
-				? canonicalKey(configured) === keyId
+				? !(keyId === "enter" && data === "\n") && canonicalKey(configured) === keyId
 				: currentHost().matchesKey?.(data, configured) === true ||
 					matchesAcceptKeyRaw(data, configured);
 		};

@@ -6469,7 +6469,16 @@ describe("OMP 19 composer input surface", () => {
 		expect(omp19PreemptedKey(raw)).toBe(key);
 	});
 
-	test("C1: composer Enter accepts a suggestion with the return alias", async () => {
+	test.each([
+		["CR", "\r", true, "A"],
+		["LF", "\n", false, ""],
+	] as const)("C1: composer %s respects the return binding without swallowing a newline", async (_label, raw, consumed, draft) => {
+		const decoderSpecifier = "omp19-test-tui/driver/input/keys";
+		const { decodeKey }: {
+			decodeKey(raw: string, ctx: { kitty: boolean; backspaceIsCtrl: boolean }): { id: string; raw: string } | null;
+		} = await import(decoderSpecifier);
+		const key = decodeKey(raw, { kitty: false, backspaceIsCtrl: false })!;
+		expect(key.id).toBe("enter");
 		writeFile(tmpHome, "next-prompt.json", JSON.stringify({
 			enabled: true,
 			acceptKey: "return",
@@ -6487,8 +6496,8 @@ describe("OMP 19 composer input surface", () => {
 		expect(fake.keyHandlers).toHaveLength(1);
 		await fake.handlers.get("agent_end")!({}, fake.ctx);
 		expect(fake.widgetContent?.[0]).toContain("A");
-		expect(fake.deliverKey("enter", "\r")).toBe(true);
-		expect(fake.editorText).toBe("A");
+		expect(fake.deliverKey(key.id, key.raw)).toBe(consumed);
+		expect(fake.editorText).toBe(draft);
 		expect(fake.widgetContent).toBeUndefined();
 	});
 
