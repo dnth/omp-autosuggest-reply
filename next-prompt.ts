@@ -17,36 +17,18 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { truncate, visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import { widgetActionOf } from "@oh-my-pi/pi-tui/term/keymap";
-import { createNextPromptExtension, type HostAdapter } from "./src/core.ts";
+import { createNextPromptExtension } from "./src/core.ts";
+import { createOmp19Adapter } from "./src/omp19-adapter.ts";
 
 export * from "./src/core.ts";
 
-const editorEditActions = [
-	"editor.deleteCharBackward",
-	"editor.deleteCharForward",
-	"editor.deleteWordBackward",
-	"editor.deleteWordForward",
-	"editor.deleteToLineStart",
-	"editor.deleteToLineEnd",
-	"editor.yank",
-	"editor.yankPop",
-	"editor.undo",
-] as const;
-
-const adapter: HostAdapter = {
+const adapter = createOmp19Adapter({
 	configDirName: CONFIG_DIR_NAME,
 	getAgentDir,
 	canonicalKeyId,
-	isDeleteKey: (id) => {
-		const exact = widgetActionOf(id, editorEditActions);
-		const action = exact ?? (id === "shift+backspace" || id === "shift+delete"
-			? widgetActionOf(id.slice(6), editorEditActions)
-			: undefined);
-		return action?.startsWith("editor.delete") ?? false;
-	},
 	visibleWidth,
 	truncateToWidth: (text, maxWidth) => truncate(text, maxWidth, ""),
-};
+}, widgetActionOf);
 
 const extension = createNextPromptExtension(adapter);
 
