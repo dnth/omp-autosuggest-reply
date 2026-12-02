@@ -18,6 +18,7 @@ import {
 	truncateToWidth,
 	visibleWidth,
 	type KeyId,
+	type TUI,
 } from "@oh-my-pi/pi-tui";
 import { createNextPromptExtension, type HostAdapter } from "../src/core.ts";
 
@@ -31,6 +32,23 @@ const adapter: HostAdapter = {
 	visibleWidth,
 	truncateToWidth: (text, maxWidth) => truncateToWidth(text, maxWidth, ""),
 	CustomEditor,
+	hasEditorAttachments(ui) {
+		const widgetUI = ui as unknown as {
+			setWidget(
+				key: string,
+				content?: (tui: TUI) => { render(): string[]; invalidate(): void },
+			): void;
+		};
+		const key = "next-prompt-attachment-check";
+		let hasAttachments = false;
+		widgetUI.setWidget(key, (tui) => {
+			const editor = tui.getFocused() as { composerChips?(): readonly unknown[] } | null;
+			hasAttachments = (editor?.composerChips?.().length ?? 0) > 0;
+			return { render: () => [], invalidate: () => {} };
+		});
+		widgetUI.setWidget(key);
+		return hasAttachments;
+	},
 };
 
 const extension = createNextPromptExtension(adapter);

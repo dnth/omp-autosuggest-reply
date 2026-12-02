@@ -1423,12 +1423,13 @@ function nextPromptExtension(pi) {
         line = `${DIM}\u2191 choosing mode\u2026${RESET}`;
       else if (kind === "enhancing")
         line = `${DIM}\u2191 ${verb[0]} prompt\u2026${RESET}`;
-      else if (kind === "enhanced" || kind === "unchanged") {
+      else if (kind === "enhanced" || kind === "unchanged" || kind === "refused") {
         const order = enhanceRuntime.order;
         const hasNext = order && nextAutoCycleIndex(enhanceRuntime, (enhanceRuntime.cursor ?? -1) + 1) < order.length;
-        if (kind === "unchanged") {
+        if (kind !== "enhanced") {
           const nextHint = hasNext ? `  (${key} next mode)` : "";
-          line = `${ACCENT}\u2191 ${mode}: nothing to change${RESET}${DIM}${nextHint}${RESET}`;
+          const outcome = kind === "refused" ? "rewrite refused" : "nothing to change";
+          line = `${ACCENT}\u2191 ${mode}: ${outcome}${RESET}${DIM}${nextHint}${RESET}`;
         } else {
           const action = order ? `auto \xB7 ${key} ${hasNext ? "next mode" : "to restore original"}` : key;
           line = `${ACCENT}\u2191 ${verb[1]}${RESET}${DIM}  (${action} \xB7 Esc to revert)${RESET}`;
@@ -1798,16 +1799,16 @@ function nextPromptExtension(pi) {
     if (ref.inflight === ac)
       ref.inflight = undefined;
   }
-  function finishEnhance(enhance, ac) {
+  function finishEnhance(enhance, ac, outcome) {
     if (ref.enhanceInflight !== ac)
       return;
     ref.enhanceInflight = undefined;
     const rt = enhance.runtime;
     rt.pending = false;
-    if (rt.showing !== "none")
+    if (outcome)
+      enhance.showHint(outcome.kind, outcome.mode);
+    else if (rt.showing !== "none")
       enhance.showHint(rt.showing, rt.mode);
-    else if (rt.order)
-      enhance.showHint("unchanged", rt.mode);
     else
       enhance.showHint(undefined);
   }
@@ -1863,8 +1864,11 @@ function nextPromptExtension(pi) {
       const compactMarker = /(?:[\uD83D\uDCF7\uD83C\uDFAC\uD83D\uDCC4\uf03e\uf008\uf15c]|(?<![\w./-])(?:img|vid|txt)) #[1-9]\d*/u;
       const glyphs = ["chip.image", "chip.video", "chip.paste"].map((key) => ctx.ui.theme?.symbol?.(key)).filter((glyph) => Boolean(glyph));
       const numberedReferences = / #[1-9]\d*/g;
-      const hasAttachment = (draft) => legacyMarker.test(draft) || compactMarker.test(draft) || [...draft.matchAll(numberedReferences)].some(({ index }) => glyphs.some((glyph) => draft.slice(0, index).endsWith(glyph)));
-      if (hasAttachment(text) || hasAttachment(editorText)) {
+      const hasAttachment = (draft) => legacyMarker.test(draft) || compactMarker.test(draft) || [...draft.matchAll(numberedReferences)].some(({ index }) => glyphs.some((glyph) => {
+        const prefix = draft.slice(0, index);
+        return prefix.endsWith(glyph) && (!/^\w/.test(glyph) || !/[\w./-]$/.test(prefix.slice(0, -glyph.length)));
+      }));
+      if (hasAttachment(text) || hasAttachment(editorText) || / #[1-9]\d*/.test(editorText) && currentHost().hasEditorAttachments?.(ctx.ui)) {
         ctx.ui.notify("next-prompt: enhance skipped: the draft holds a collapsed paste or attachment; expand or remove it first", "info");
         return;
       }
@@ -1983,7 +1987,6 @@ function nextPromptExtension(pi) {
         rt.order = enhanceCycleFrom(mode);
         rt.results = {};
         rt.cursor = 0;
-        rt.mode = mode;
       }
       rt.results[mode] = alreadyClear || rejected ? null : enhanced;
       if (step !== undefined && rt.order)
@@ -1992,7 +1995,8 @@ function nextPromptExtension(pi) {
     if (alreadyClear && editorMatches && step === undefined) {
       ctx.ui.notify("next-prompt: prompt already clear", "info");
     }
-    finishEnhance(enhance, ac);
+    const outcome = rejected ? "refused" : auto && alreadyClear && editorMatches ? "unchanged" : undefined;
+    finishEnhance(enhance, ac, outcome && { kind: outcome, mode });
     if (alreadyClear && editorMatches && step !== undefined) {
       stepAutoCycle(state, enhance, editorText);
     }

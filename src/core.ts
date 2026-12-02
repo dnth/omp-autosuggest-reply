@@ -106,6 +106,7 @@ export type HostAdapter = HostMetrics & {
 	/** Host normalizer for configured key ids (OMP 19 `canonicalKeyId`). */
 	canonicalKeyId?(keyId: string): string;
 	isDeleteKey?(keyId: string, raw: string): boolean;
+	hasEditorAttachments?(ui: HostCtx["ui"]): boolean;
 } & (
 	| { CustomEditor: abstract new (...args: never[]) => object; cursorMarker: string }
 	| { CustomEditor?: never; cursorMarker?: never }
@@ -1780,6 +1781,7 @@ export type EnhanceHintKind =
 	| "enhancing"
 	| "enhanced"
 	| "unchanged"
+	| "refused"
 	| "original";
 
 /**
@@ -2774,16 +2776,17 @@ function nextPromptExtension(pi: ExtensionAPI): void {
 			if (kind === "classifying") line = `${DIM}↑ choosing mode…${RESET}`;
 			else if (kind === "enhancing")
 				line = `${DIM}↑ ${verb[0]} prompt…${RESET}`;
-			else if (kind === "enhanced" || kind === "unchanged") {
+			else if (kind === "enhanced" || kind === "unchanged" || kind === "refused") {
 				const order = enhanceRuntime.order;
 				const hasNext =
 					order && nextAutoCycleIndex(
 						enhanceRuntime,
 						(enhanceRuntime.cursor ?? -1) + 1,
 					) < order.length;
-				if (kind === "unchanged") {
+				if (kind !== "enhanced") {
 					const nextHint = hasNext ? `  (${key} next mode)` : "";
-					line = `${ACCENT}↑ ${mode}: nothing to change${RESET}${DIM}${nextHint}${RESET}`;
+					const outcome = kind === "refused" ? "rewrite refused" : "nothing to change";
+					line = `${ACCENT}↑ ${mode}: ${outcome}${RESET}${DIM}${nextHint}${RESET}`;
 				} else {
 					const action = order
 						? `auto · ${key} ${hasNext ? "next mode" : "to restore original"}`
@@ -3279,13 +3282,17 @@ function nextPromptExtension(pi: ExtensionAPI): void {
 	}
 
 	/** Clear enhance in-flight state; keep the hint for whatever the editor still shows. */
-	function finishEnhance(enhance: EnhanceController, ac: AbortController): void {
+	function finishEnhance(
+		enhance: EnhanceController,
+		ac: AbortController,
+		outcome?: { kind: "unchanged" | "refused"; mode: EnhanceMode },
+	): void {
 		if (ref.enhanceInflight !== ac) return;
 		ref.enhanceInflight = undefined;
 		const rt = enhance.runtime;
 		rt.pending = false;
-		if (rt.showing !== "none") enhance.showHint(rt.showing, rt.mode);
-		else if (rt.order) enhance.showHint("unchanged", rt.mode);
+		if (outcome) enhance.showHint(outcome.kind, outcome.mode);
+		else if (rt.showing !== "none") enhance.showHint(rt.showing, rt.mode);
 		else enhance.showHint(undefined);
 	}
 
@@ -3378,9 +3385,16 @@ function nextPromptExtension(pi: ExtensionAPI): void {
 			const hasAttachment = (draft: string) =>
 				legacyMarker.test(draft) || compactMarker.test(draft) ||
 				[...draft.matchAll(numberedReferences)].some(({ index }) =>
-					glyphs.some((glyph) => draft.slice(0, index).endsWith(glyph)),
+					glyphs.some((glyph) => {
+						const prefix = draft.slice(0, index);
+						return prefix.endsWith(glyph) &&
+							(!/^\w/.test(glyph) || !/[\w./-]$/.test(prefix.slice(0, -glyph.length)));
+					}),
 				);
-			if (hasAttachment(text) || hasAttachment(editorText)) {
+			if (
+				hasAttachment(text) || hasAttachment(editorText) ||
+				(/ #[1-9]\d*/.test(editorText) && currentHost().hasEditorAttachments?.(ctx.ui))
+			) {
 				ctx.ui.notify(
 					"next-prompt: enhance skipped: the draft holds a collapsed paste or attachment; expand or remove it first",
 					"info",
@@ -3546,7 +3560,6 @@ function nextPromptExtension(pi: ExtensionAPI): void {
 				rt.order = enhanceCycleFrom(mode);
 				rt.results = {};
 				rt.cursor = 0;
-				rt.mode = mode;
 			}
 			rt.results![mode] = alreadyClear || rejected ? null : enhanced;
 			if (step !== undefined && rt.order) rt.cursor = rt.order.indexOf(mode);
@@ -3554,7 +3567,8 @@ function nextPromptExtension(pi: ExtensionAPI): void {
 		if (alreadyClear && editorMatches && step === undefined) {
 			ctx.ui.notify("next-prompt: prompt already clear", "info");
 		}
-		finishEnhance(enhance, ac);
+		const outcome = rejected ? "refused" : auto && alreadyClear && editorMatches ? "unchanged" : undefined;
+		finishEnhance(enhance, ac, outcome && { kind: outcome, mode });
 		if (alreadyClear && editorMatches && step !== undefined) {
 			stepAutoCycle(state, enhance, editorText);
 		}

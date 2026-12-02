@@ -2375,6 +2375,7 @@ function makeOmpFake(opts: {
 	hasUI?: boolean;
 	/** Omit the hasUI key entirely (context with neither host marker — B9). */
 	omitHasUI?: boolean;
+	theme?: { symbol(key: string): string };
 	confirmResult?:
 		| boolean
 		| Promise<boolean>
@@ -2544,6 +2545,7 @@ function makeOmpFake(opts: {
 		ui: {
 			notify: (m: string, t: "info" | "warning" | "error" = "info") =>
 				calls.notifies.push([m, t]),
+			theme: opts.theme,
 			...(opts.selectUnavailable
 				? {}
 				: {
@@ -5635,9 +5637,10 @@ describe("enhance key handling (onTerminalInput)", () => {
 
 	test("EN19-omp: the legacy editor enhances ordinary numbered references", async () => {
 		const { fake } = await setupOmp({
+			theme: { symbol: (key) => key === "chip.paste" ? "txt" : "" },
 			completeSimpleResult: textReply("Review the second configuration file."),
 		});
-		fake.setEditorText("/enhance Review config.txt #2 before changing it.");
+		fake.setEditorText("/enhance Review config.txt #2 and admintxt #6 before changing them.");
 		expect(fake.inputHandler!(ENHANCE_KEY)).toEqual({ consume: true });
 		await sleep(0);
 		expect(fake.calls.ompComplete).toHaveLength(1);
@@ -6684,6 +6687,7 @@ describe("OMP 19 composer input surface", () => {
 			completeSimpleResults: [
 				textReply("enhance"),
 				textReply("Review 📄 #1."),
+				textReply("Inspect 📷 #2."),
 				textReply("Explain the parser and its inputs."),
 			],
 		});
@@ -6692,10 +6696,18 @@ describe("OMP 19 composer input surface", () => {
 		await sleep(0);
 		expect(fake.editorText).toBe("explain parser");
 		expect(fake.calls.ompComplete).toHaveLength(2);
+		expect(fake.widgetContent?.[0]).toContain("↑ enhance: rewrite refused");
+		expect(fake.widgetContent?.[0]).toContain("next mode");
+		expect(fake.deliverKey("ctrl+up", ENHANCE_KEY)).toBe(true);
+		await sleep(0);
+		expect(fake.editorText).toBe("explain parser");
+		expect(fake.calls.ompComplete).toHaveLength(3);
+		expect(fake.widgetContent?.[0]).toContain("↑ reframe: rewrite refused");
 		expect(fake.deliverKey("ctrl+up", ENHANCE_KEY)).toBe(true);
 		await sleep(0);
 		expect(fake.editorText).toBe("Explain the parser and its inputs.");
-		expect(fake.calls.ompComplete).toHaveLength(3);
+		expect(fake.calls.ompComplete).toHaveLength(4);
+		expect(fake.widgetContent?.[0]).toContain("↑ sharpened");
 	});
 
 	test("C8g: refusing a suggestion leaves the other candidates available", async () => {
