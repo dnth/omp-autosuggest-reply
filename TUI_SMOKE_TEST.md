@@ -29,16 +29,18 @@ automatic extension discovery. Run the Pi bundle build first if you edited `src/
 
 ```bash
 worktree="$PWD"
-PI_CODING_AGENT_DIR="$(mktemp -d)" pi --no-extensions --no-session --extension "$worktree/pi/next-prompt.ts"
-OMP_PROFILE=next-prompt-smoke-18 omp-18.22.2.bak --no-extensions --no-session --extension "$worktree/omp18/next-prompt.ts"
-OMP_PROFILE=next-prompt-smoke-19 omp-19.3.0.bak --no-extensions --no-session --extension "$worktree/next-prompt.ts"
+pi_profile="$(mktemp -d)"
+PI_CODING_AGENT_DIR="$pi_profile" pi --no-extensions --session-dir "$pi_profile/sessions" --extension "$worktree/pi/next-prompt.ts"
+OMP_PROFILE=next-prompt-smoke-18 omp-18.22.2.bak --no-extensions --extension "$worktree/omp18/next-prompt.ts"
+OMP_PROFILE=next-prompt-smoke-19 omp-19.3.0.bak --no-extensions --extension "$worktree/next-prompt.ts"
 ```
 
 Use the equivalent binary name if installed under another name. Set up model
-access in the smoke profiles before running cases that call a model.
+access in the smoke profiles before running cases that call a model. Reuse
+the same `pi_profile` when restarting Pi for a lifecycle check.
 
-- [ ] On each host, add `-p "Reply OK"` to its launch command and confirm
-  startup reports no extension-load error.
+- [ ] For the separate headless load check, add `--no-session -p "Reply OK"` to
+  each launch command and confirm startup reports no extension-load error.
 
 ## Opt-in and live session control (both hosts)
 
@@ -111,8 +113,9 @@ the other extension owns the input editor before running `/autosuggest-reply on`
   ghost installed; the cursor block stays on the correct grapheme.
 - [ ] History browsing (up/down), undo, kill-ring, and paste behave normally
   with the ghost editor installed.
-- [ ] Run `/reload`, `/new`, `/resume`, `/fork`, and `/clone`; acceptance and
-  rendering continue without duplicate listeners or double-installed editors
+- [ ] Run a turn in the candidate session so it can be resumed. Then exercise
+  `/reload`, `/new`, `/resume`, `/fork`, and `/clone` with the same profile.
+  Acceptance and rendering continue without duplicate listeners or double-installed editors
   (no double ghost/widgets, no doubled accept key).
 - [ ] **Pi.** Start with another custom editor installed. Next-prompt warns
   about the existing editor and tries ghost mode. If ghost rendering fails

@@ -128,26 +128,23 @@ const omp18TestAdapter: HostAdapter = {
 	CustomEditor,
 };
 
-const omp19KeyAliases = new Map([
-	["return", "enter"],
-	["Return", "enter"],
-	["TAB", "tab"],
-	["pageup", "pageUp"],
-]);
+const omp19KeyIdSpecifier = "omp19-test-agent/config/keybindings/key-id";
+const { canonicalKeyId }: { canonicalKeyId(keyId: string): string } =
+	await import(omp19KeyIdSpecifier);
+const omp19KeymapSpecifier = "omp19-test-tui/term/keymap";
+const omp19Keymap: {
+	setWidgetKeymap(overrides?: { "editor.deleteCharBackward": readonly string[] }): void;
+	widgetKeyBound(id: string, action: "editor.deleteCharBackward"): boolean;
+	widgetActionOf<A extends string>(id: string, actions: readonly A[]): A | undefined;
+} = await import(omp19KeymapSpecifier);
 
-const omp19DeleteKeys = new Set([
-	"backspace", "delete", "shift+backspace", "shift+delete",
-	"ctrl+backspace", "ctrl+delete", "ctrl+u", "ctrl+k",
-]);
-
-const omp19TestAdapter: HostAdapter = {
+const omp19TestAdapter = createOmp19Adapter({
 	configDirName: ".omp",
 	getAgentDir: () => process.env.PI_CODING_AGENT_DIR!,
-	canonicalKeyId: (keyId) => omp19KeyAliases.get(keyId) ?? keyId,
-	isDeleteKey: (keyId) => omp19DeleteKeys.has(keyId),
+	canonicalKeyId,
 	visibleWidth,
 	truncateToWidth: (text, maxWidth) => truncateToWidth(text, maxWidth, ""),
-};
+}, omp19Keymap.widgetActionOf);
 
 createNextPromptExtension(piTestAdapter);
 
@@ -6813,31 +6810,20 @@ describe("OMP 19 composer input surface", () => {
 	});
 
 	test("C11b: the production OMP adapter follows a live F8 delete binding", async () => {
-		const keymapSpecifier = "omp19-test-tui/term/keymap";
-		const keymap: {
-			setWidgetKeymap(overrides?: { "editor.deleteCharBackward": readonly string[] }): void;
-			widgetKeyBound(id: string, action: "editor.deleteCharBackward"): boolean;
-			widgetActionOf<A extends string>(id: string, actions: readonly A[]): A | undefined;
-		} = await import(keymapSpecifier);
-
 		try {
 			vi.useFakeTimers();
-			keymap.setWidgetKeymap({ "editor.deleteCharBackward": ["f8"] });
-			const fake = makeOmpFake({
+			omp19Keymap.setWidgetKeymap({ "editor.deleteCharBackward": ["f8"] });
+			const { fake } = await setupOmp({
 				branch: [assistantEntry("Pick an option.")],
 				composerOnly: true,
 				completeSimpleResult: textReply("A"),
 			});
-			const adapter = createOmp19Adapter(omp19TestAdapter, keymap.widgetActionOf);
-			createNextPromptExtension(adapter)(fake.pi);
-			ensureTestEnabled();
-			await fake.handlers.get("session_start")!({}, fake.ctx);
 			await fake.handlers.get("agent_end")!({}, fake.ctx);
 			expect(fake.deliverKey("enter", "\r")).toBe(true);
 			expect(fake.editorText).toBe("A");
 
 			expect(fake.deliverKey("f8", "\x1b[19~")).toBe(false);
-			expect(keymap.widgetKeyBound("f8", "editor.deleteCharBackward")).toBe(true);
+			expect(omp19Keymap.widgetKeyBound("f8", "editor.deleteCharBackward")).toBe(true);
 			fake.setEditorText(fake.editorText.slice(0, -1));
 			expect(fake.deliverKey("f8", "\x1b[19;1:2~", "repeat")).toBe(false);
 			vi.advanceTimersByTime(2500);
@@ -6845,12 +6831,12 @@ describe("OMP 19 composer input surface", () => {
 
 			expect(fake.deliverKey("f8", "\x1b[19;1:2~", "repeat")).toBe(false);
 			expect(fake.widgetContent?.[0]).toContain("A");
-			keymap.setWidgetKeymap();
+			omp19Keymap.setWidgetKeymap();
 			expect(fake.deliverKey("f8", "\x1b[19;1:2~", "repeat")).toBe(false);
 			expect(fake.widgetContent).toBeUndefined();
 			expect(fake.calls.ompComplete).toHaveLength(1);
 		} finally {
-			keymap.setWidgetKeymap();
+			omp19Keymap.setWidgetKeymap();
 			createNextPromptExtension(piTestAdapter);
 		}
 	});

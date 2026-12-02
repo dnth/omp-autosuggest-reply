@@ -15,7 +15,7 @@ const editorEditActions = [
 type EditorEditAction = (typeof editorEditActions)[number];
 
 export function createOmp19Adapter(
-	host: HostMetrics & Pick<HostAdapter, "configDirName" | "getAgentDir" | "canonicalKeyId">,
+	host: HostMetrics & Required<Pick<HostAdapter, "configDirName" | "getAgentDir" | "canonicalKeyId">>,
 	widgetActionOf: (id: string, actions: readonly EditorEditAction[]) => EditorEditAction | undefined,
 ): HostAdapter {
 	return {

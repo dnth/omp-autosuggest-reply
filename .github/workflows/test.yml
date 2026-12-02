@@ -120,11 +120,11 @@ jobs:
           manifest=/tmp/np-extracted/package/package.json
           jq '.omp.extensions = ["./omp18/next-prompt.ts"]' "$manifest" > "$manifest.tmp"
           mv "$manifest.tmp" "$manifest"
-          OMP_PROFILE=next-prompt-ci ./node_modules/.bin/omp plugin install /tmp/np-extracted/package
+          OMP_PROFILE=next-prompt-ci bun ./node_modules/@oh-my-pi/pi-coding-agent/dist/cli.js plugin install /tmp/np-extracted/package
 
       - name: Require zero plugin errors via omp plugin doctor
         run: |
-          OMP_PROFILE=next-prompt-ci ./node_modules/.bin/omp plugin doctor --json > /tmp/doctor.json
+          OMP_PROFILE=next-prompt-ci bun ./node_modules/@oh-my-pi/pi-coding-agent/dist/cli.js plugin doctor --json > /tmp/doctor.json
           cat /tmp/doctor.json
           errors=$(jq '[.[] | select(.status == "error")] | length' /tmp/doctor.json)
           if [ "$errors" -ne 0 ]; then
