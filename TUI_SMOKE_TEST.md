@@ -102,6 +102,11 @@ Run each sequence in `widget`, `ghost`, and `both`:
 
 ### Editor integration (Pi / OMP 18)
 
+For the two coexistence checks, add `--extension "/absolute/path/to/other-editor.ts"`
+to the Pi or OMP 18 candidate launch command alongside the next-prompt entry.
+Use `"enabled": false` and `"renderMode": "ghost"` for next-prompt. Confirm
+the other extension owns the input editor before running `/autosuggest-reply on`.
+
 - [ ] IME input and wide Unicode cursor placement (CJK/emoji) work with the
   ghost installed; the cursor block stays on the correct grapheme.
 - [ ] History browsing (up/down), undo, kill-ring, and paste behave normally

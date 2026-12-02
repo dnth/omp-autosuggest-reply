@@ -6710,6 +6710,25 @@ describe("OMP 19 composer input surface", () => {
 		expect(fake.calls.ompComplete).toHaveLength(1);
 	});
 
+	test.each([
+		["enter", "\r"],
+		["right", "\x1b[C"],
+	] as const)("C9c: host-preempted Escape dismisses before batched %s", async (id, raw) => {
+		const { fake } = await setupOmp({
+			branch: [assistantEntry("Pick an option.")],
+			composerOnly: true,
+			completeSimpleResult: textReply("First option.\nSecond option."),
+		});
+		await fake.handlers.get("agent_end")!({}, fake.ctx);
+		expect(fake.widgetContent?.[0]).toContain("First option.");
+		expect(fake.deliverRaw("\x1b[27u")).toBeUndefined();
+		expect(fake.deliverRaw(raw)).toBeUndefined();
+		expect(fake.deliverKey(id, raw)).toBe(false);
+		expect(fake.editorText).toBe("");
+		expect(fake.widgetContent).toBeUndefined();
+		expect(fake.calls.ompComplete).toHaveLength(1);
+	});
+
 	test.each(["suggestion", "enhancement"] as const)("C10: host-preempted Escape aborts a pending %s", async (kind) => {
 		let finish!: (result: ReturnType<typeof textReply>) => void;
 		const response = new Promise<ReturnType<typeof textReply>>((resolve) => { finish = resolve; });
@@ -6729,7 +6748,12 @@ describe("OMP 19 composer input surface", () => {
 			const signal = fake.calls.ompComplete[0]?.signal;
 			expect(signal?.aborted).toBe(false);
 			expect(fake.deliverRaw("\x1b[27u")).toBeUndefined();
-			await Promise.resolve();
+			if (kind === "enhancement") {
+				expect(fake.deliverRaw("\x1b[D")).toBeUndefined();
+				expect(fake.deliverKey("left", "\x1b[D")).toBe(false);
+			} else {
+				await Promise.resolve();
+			}
 			expect(signal?.aborted).toBe(true);
 		} finally {
 			finish(textReply("Late model reply."));
@@ -6763,7 +6787,8 @@ describe("OMP 19 composer input surface", () => {
 		if (repeat) expect(fake.deliverKey(lastKey, repeat, "repeat")).toBe(false);
 		else {
 			expect(fake.deliverRaw("\x1b")).toBeUndefined();
-			await Promise.resolve();
+			expect(fake.deliverRaw("\x7f")).toBeUndefined();
+			expect(fake.deliverKey("backspace", "\x7f", "repeat")).toBe(false);
 		}
 		vi.advanceTimersByTime(2500);
 		if (lastKey === "escape") expect(fake.widgetContent).toBeUndefined();

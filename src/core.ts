@@ -2865,11 +2865,19 @@ function nextPromptExtension(pi: ExtensionAPI): void {
 		if (composerKeyHandler) {
 			const handleKey = makeInputHandler(state, enhance, false);
 			let composerHadLastKey = true;
-			let composerDispatches = 0;
+			let pendingEscape: { raw: string; before: string; generation: number } | undefined;
+			const flushEscape = () => {
+				const escape = pendingEscape;
+				pendingEscape = undefined;
+				if (!escape || ref.state !== state || state.inputGeneration !== escape.generation) return;
+				if (enhance.enabled && enhance.runtime.pending) revertEnhance(state, enhance);
+				invalidateForEdit(state, escape.before, false, enhance);
+			};
 			const unsubComposer = composerKeyHandler((key) => {
 				composerHadLastKey = true;
 				if (key.kind === "release") return false;
-				composerDispatches += 1;
+				if (key.id === "escape" && pendingEscape?.raw === key.raw) pendingEscape = undefined;
+				else flushEscape();
 				pendingPaste = undefined;
 				return handleKey(key.raw, key.id)?.consume === true;
 			});
@@ -2884,6 +2892,7 @@ function nextPromptExtension(pi: ExtensionAPI): void {
 				return [];
 			});
 			const unsubRaw = ctx.ui.onTerminalInput((data) => {
+				flushEscape();
 				if (data.startsWith("\x1b[200~")) {
 					if (pendingPaste?.generation !== state.inputGeneration) {
 						pendingPaste = { before: state.getEditorText(), generation: state.inputGeneration };
@@ -2902,15 +2911,12 @@ function nextPromptExtension(pi: ExtensionAPI): void {
 				if (!preempted) return undefined;
 				if (!handleKey(data, preempted, preempted === "escape")?.consume) {
 					if (preempted === "escape") {
-						const dispatches = composerDispatches;
-						const generation = state.inputGeneration;
-						const editorTextBefore = state.getEditorText();
-						queueMicrotask(() => {
-							if (composerDispatches !== dispatches || ref.state !== state ||
-								state.inputGeneration !== generation) return;
-							if (enhance.enabled && enhance.runtime.pending) revertEnhance(state, enhance);
-							invalidateForEdit(state, editorTextBefore, false, enhance);
-						});
+						pendingEscape = {
+							raw: data,
+							before: state.getEditorText(),
+							generation: state.inputGeneration,
+						};
+						queueMicrotask(flushEscape);
 					}
 					return undefined;
 				}
@@ -2918,6 +2924,7 @@ function nextPromptExtension(pi: ExtensionAPI): void {
 				return { consume: true };
 			});
 			ref.unsubInput = () => {
+				pendingEscape = undefined;
 				pendingPaste = undefined;
 				unsubDecorator?.();
 				unsubComposer();
