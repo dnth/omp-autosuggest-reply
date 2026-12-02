@@ -5743,6 +5743,51 @@ describe("enhance key handling (onTerminalInput)", () => {
 		expect(fake.calls.ompComplete).toHaveLength(5);
 		expect(fake.editorText).toBe("Fix the regression in PR #123.");
 	});
+
+	test.each([
+		["ordinary reference", "Fix the parser in PR #123.", true, true],
+		["retained attachment", "Review PASTE #1.", true, false],
+		["unknown composer", "Fix the parser in PR #123.", false, false],
+	] as const)("EN22-omp: generated write under nested overlays handles %s", async (_case, reply, knownComposer, applies) => {
+		const entry = "./omp18/next-prompt.ts";
+		const { default: install }: { default: typeof import("./src/entry-pi.ts").default } =
+			await import(entry);
+		const draft = "/enhance fix the parser";
+		const composer = Object.assign(Object.create(CustomEditor.prototype), {
+			getText: (): string => fake.editorText,
+			composerChips: () => [],
+			atoms: new Map([["PASTE #1", "Removed private text"]]),
+		}) as CustomEditor;
+		const overlayEditor = Object.assign(Object.create(CustomEditor.prototype), {
+			getText: () => draft,
+			atoms: new Map(),
+		}) as CustomEditor;
+		const picker = {};
+		let focused: object = composer;
+		const tui = {
+			getFocused: () => focused,
+			overlayStack: [] as Array<{ component: object; preFocus: object | null }>,
+		};
+		let finish!: (result: ReturnType<typeof textReply>) => void;
+		const response = new Promise<ReturnType<typeof textReply>>((resolve) => { finish = resolve; });
+		const fake = makeOmpFake({ widgetTui: tui, completeSimpleResult: response });
+		install(fake.pi);
+		ensureTestEnabled();
+		await fake.handlers.get("session_start")!({}, fake.ctx);
+		fake.setEditorText(draft);
+		fake.inputHandler!(ENHANCE_KEY);
+		await sleep(0);
+		expect(fake.calls.ompComplete).toHaveLength(1);
+
+		tui.overlayStack.push(
+			{ component: picker, preFocus: knownComposer ? composer : null },
+			{ component: { ownsOverlayFocusTarget: (target: object) => target === overlayEditor }, preFocus: picker },
+		);
+		focused = overlayEditor;
+		finish(textReply(reply));
+		await sleep(0);
+		expect(fake.editorText).toBe(applies ? reply : draft);
+	});
 });
 
 describe("enhance modes (/sharpen, /reframe prefix)", () => {

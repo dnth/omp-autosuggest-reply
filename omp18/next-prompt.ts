@@ -42,13 +42,20 @@ const adapter: HostAdapter = {
 		const key = "next-prompt-attachment-check";
 		let hasAttachments: boolean | undefined;
 		widgetUI.setWidget(key, (tui) => {
-			const editor = tui.getFocused();
+			let editor = tui.getFocused();
+			type Component = NonNullable<typeof editor>;
+			const ownsFocus = (component: Component, target: Component | null) =>
+				target !== null && (component === target ||
+					(component as Component & { ownsOverlayFocusTarget?(target: Component): boolean })
+						.ownsOverlayFocusTarget?.(target) === true);
+			if (incomingText !== undefined) {
+				for (let i = tui.overlayStack.length - 1; i >= 0; i--) {
+					const { component, preFocus } = tui.overlayStack[i]!;
+					if (ownsFocus(component, editor)) editor = preFocus;
+				}
+			}
 			if (editor instanceof CustomEditor && editor.getText() === ui.getEditorText()) {
-				const overlayOwnsFocus = tui.overlayStack.some(({ component }) =>
-					component === editor ||
-					(component as typeof component & { ownsOverlayFocusTarget?(target: typeof editor): boolean })
-						.ownsOverlayFocusTarget?.(editor) === true,
-				);
+				const overlayOwnsFocus = tui.overlayStack.some(({ component }) => ownsFocus(component, editor));
 				if (!overlayOwnsFocus) {
 					const composer = editor as CustomEditor & {
 						composerChips?(): readonly unknown[];
