@@ -107,6 +107,7 @@ export type HostAdapter = HostMetrics & {
 	matchesKey?(data: string, keyId: string): boolean;
 	/** Host normalizer for configured key ids (OMP 19 `canonicalKeyId`). */
 	canonicalKeyId?(keyId: string): string;
+	isDeleteKey?(keyId: string): boolean;
 } & (
 	| { CustomEditor: abstract new (...args: never[]) => object; cursorMarker: string }
 	| { CustomEditor?: never; cursorMarker?: never }
@@ -2007,6 +2008,7 @@ function makeInputHandler(
 		data: string,
 		keyId?: string,
 		observeEscape = false,
+		isRepeat = false,
 	): { consume?: boolean } | undefined => {
 		const markGlobalInput = () => {
 			if (!recordGlobalInput) return;
@@ -2033,8 +2035,7 @@ function makeInputHandler(
 				: isRightArrow(data);
 		const isDeleteKey =
 			keyId !== undefined
-				? keyId === "backspace" || keyId === "delete" ||
-					keyId === "shift+backspace" || keyId === "shift+delete"
+				? currentHost().isDeleteKey?.(keyId) === true
 				: data === "\x7f" || data === "\x08" || data === "\x1b[3~";
 
 		// Kitty protocol sends press then release. Release is not a real edit.
@@ -2122,7 +2123,8 @@ function makeInputHandler(
 		// must NOT cancel a pending re-arm — dismissSuggestion clears the
 		// re-arm timers. Every other key (Escape, up/down, printable) still
 		// cancels a pending re-arm, preserving "dismissing never re-arms".
-		invalidateForEdit(state, editorTextBefore, isDeleteKey, enhance);
+		const preserveSuggestion = isDeleteKey && isRepeat && editorTextBefore.length === 0;
+		invalidateForEdit(state, editorTextBefore, isDeleteKey, enhance, preserveSuggestion);
 		// After the generation bump, so GhostEditor's fallback sees it as handled.
 		markGlobalInput();
 		return undefined;
@@ -2139,11 +2141,12 @@ function invalidateForEdit(
 	editorTextBefore: string,
 	isDeleteKey: boolean,
 	enhance?: EnhanceController,
+	preserveSuggestion = false,
 ): void {
 	if (enhance?.runtime.original !== undefined) {
 		queueMicrotask(() => checkEnhanceEdit(state, enhance));
 	}
-	if (state.suggestion || !isDeleteKey) dismissSuggestion(state);
+	if (!isDeleteKey || (state.suggestion && !preserveSuggestion)) dismissSuggestion(state);
 	state.inputGeneration += 1;
 	state.abortInflight();
 	scheduleRearmCheck(state, editorTextBefore);
@@ -2879,7 +2882,7 @@ function nextPromptExtension(pi: ExtensionAPI): void {
 				if (key.id === "escape" && pendingEscape?.raw === key.raw) pendingEscape = undefined;
 				else flushEscape();
 				pendingPaste = undefined;
-				return handleKey(key.raw, key.id)?.consume === true;
+				return handleKey(key.raw, key.id, false, key.kind === "repeat")?.consume === true;
 			});
 			const unsubDecorator = ctx.ui.composer?.addDecorator?.((text) => {
 				const paste = pendingPaste;

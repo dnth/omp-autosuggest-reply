@@ -1106,7 +1106,7 @@ function checkEnhanceEdit(state, enhance) {
   enhance.showHint(undefined);
 }
 function makeInputHandler(state, enhance, recordGlobalInput = true) {
-  return (data, keyId, observeEscape = false) => {
+  return (data, keyId, observeEscape = false, isRepeat = false) => {
     const markGlobalInput = () => {
       if (!recordGlobalInput)
         return;
@@ -1121,7 +1121,7 @@ function makeInputHandler(state, enhance, recordGlobalInput = true) {
     const isEscape = keyId !== undefined ? keyId === "escape" : data === "\x1B";
     const isPrevious = keyId !== undefined ? keyId === "left" || keyId === "alt+<" || keyId === "alt+," || keyId === "alt+shift+," || keyId === "alt+shift+<" : isLeftArrow(data);
     const isNext = keyId !== undefined ? keyId === "right" || keyId === "alt+>" || keyId === "alt+." || keyId === "alt+shift+." || keyId === "alt+shift+>" : isRightArrow(data);
-    const isDeleteKey = keyId !== undefined ? keyId === "backspace" || keyId === "delete" || keyId === "shift+backspace" || keyId === "shift+delete" : data === "\x7F" || data === "\b" || data === "\x1B[3~";
+    const isDeleteKey = keyId !== undefined ? currentHost().isDeleteKey?.(keyId) === true : data === "\x7F" || data === "\b" || data === "\x1B[3~";
     if (keyId === undefined && isKittyKeyRelease(data))
       return;
     if (enhance)
@@ -1172,16 +1172,17 @@ function makeInputHandler(state, enhance, recordGlobalInput = true) {
       state.requestSuggest?.();
       return { consume: true };
     }
-    invalidateForEdit(state, editorTextBefore, isDeleteKey, enhance);
+    const preserveSuggestion = isDeleteKey && isRepeat && editorTextBefore.length === 0;
+    invalidateForEdit(state, editorTextBefore, isDeleteKey, enhance, preserveSuggestion);
     markGlobalInput();
     return;
   };
 }
-function invalidateForEdit(state, editorTextBefore, isDeleteKey, enhance) {
+function invalidateForEdit(state, editorTextBefore, isDeleteKey, enhance, preserveSuggestion = false) {
   if (enhance?.runtime.original !== undefined) {
     queueMicrotask(() => checkEnhanceEdit(state, enhance));
   }
-  if (state.suggestion || !isDeleteKey)
+  if (!isDeleteKey || state.suggestion && !preserveSuggestion)
     dismissSuggestion(state);
   state.inputGeneration += 1;
   state.abortInflight();
@@ -1504,7 +1505,7 @@ function nextPromptExtension(pi) {
         else
           flushEscape();
         pendingPaste = undefined;
-        return handleKey(key.raw, key.id)?.consume === true;
+        return handleKey(key.raw, key.id, false, key.kind === "repeat")?.consume === true;
       });
       const unsubDecorator = ctx.ui.composer?.addDecorator?.((text) => {
         const paste = pendingPaste;

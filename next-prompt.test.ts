@@ -134,10 +134,16 @@ const omp19KeyAliases = new Map([
 	["pageup", "pageUp"],
 ]);
 
+const omp19DeleteKeys = new Set([
+	"backspace", "delete", "shift+backspace", "shift+delete",
+	"ctrl+backspace", "ctrl+delete", "ctrl+u", "ctrl+k", "f8",
+]);
+
 const omp19TestAdapter: HostAdapter = {
 	configDirName: ".omp",
 	getAgentDir: () => process.env.PI_CODING_AGENT_DIR!,
 	canonicalKeyId: (keyId) => omp19KeyAliases.get(keyId) ?? keyId,
+	isDeleteKey: (keyId) => omp19DeleteKeys.has(keyId),
 	visibleWidth,
 	truncateToWidth: (text, maxWidth) => truncateToWidth(text, maxWidth, ""),
 };
@@ -6343,11 +6349,11 @@ describe("OMP 19 composer input surface", () => {
 		});
 		await fake.handlers.get("agent_end")!({}, fake.ctx);
 		expect(fake.widgetContent?.[0]).toContain("A");
-		expect(fake.deliverKey("right", "\x1b[C")).toBe(true);
+		expect(fake.deliverKey("right", "\x1b[57418u")).toBe(true);
 		expect(fake.widgetContent?.[0]).toContain("B");
 		// A key release must not dismiss or consume.
 		const handler = fake.keyHandlers[0]!;
-		expect(handler({ id: "right", raw: "\x1b[C", kind: "release" })).toBe(
+		expect(handler({ id: "right", raw: "\x1b[57418;1:3u", kind: "release" })).toBe(
 			false,
 		);
 		expect(fake.widgetContent?.[0]).toContain("B");
@@ -6769,6 +6775,11 @@ describe("OMP 19 composer input surface", () => {
 		["delete", "\x1b[3~", "\x1b[3;1:2~"],
 		["shift+backspace", "\x1b[127;2u", "\x1b[127;2:2u"],
 		["shift+delete", "\x1b[3;2~", "\x1b[3;2:2~"],
+		["ctrl+backspace", "\x08", "\x1b[127;5:2u"],
+		["ctrl+delete", "\x1b[3;5~", "\x1b[3;5:2~"],
+		["ctrl+u", "\x15", "\x1b[117;5:2u"],
+		["ctrl+k", "\x0b", "\x1b[107;5:2u"],
+		["f8", "\x1b[19~", "\x1b[19;1:2~"],
 		["escape", "\x7f", undefined],
 	] as const)("C11: composer delete-to-empty followed by %s", async (lastKey, press, repeat) => {
 		vi.useFakeTimers();
@@ -6791,8 +6802,13 @@ describe("OMP 19 composer input surface", () => {
 			expect(fake.deliverKey("backspace", "\x7f", "repeat")).toBe(false);
 		}
 		vi.advanceTimersByTime(2500);
-		if (lastKey === "escape") expect(fake.widgetContent).toBeUndefined();
-		else expect(fake.widgetContent?.[0]).toContain("A");
+		if (repeat) {
+			expect(fake.widgetContent?.[0]).toContain("A");
+			expect(fake.deliverKey(lastKey, repeat, "repeat")).toBe(false);
+			expect(fake.widgetContent?.[0]).toContain("A");
+			expect(fake.deliverKey(lastKey, press)).toBe(false);
+		}
+		expect(fake.widgetContent).toBeUndefined();
 		expect(fake.calls.ompComplete).toHaveLength(1);
 	});
 });
