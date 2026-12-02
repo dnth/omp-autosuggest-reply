@@ -43,9 +43,16 @@ const adapter: HostAdapter = {
 		let hasAttachments: boolean | undefined;
 		widgetUI.setWidget(key, (tui) => {
 			const editor = tui.getFocused();
-			if (!tui.hasOverlay() && editor instanceof CustomEditor && editor.getText() === ui.getEditorText()) {
-				const chips = (editor as CustomEditor & { composerChips?(): readonly unknown[] }).composerChips?.();
-				if (chips !== undefined) hasAttachments = chips.length > 0;
+			if (editor instanceof CustomEditor && editor.getText() === ui.getEditorText()) {
+				const overlayOwnsFocus = tui.overlayStack.some(({ component }) =>
+					component === editor ||
+					(component as typeof component & { ownsOverlayFocusTarget?(target: typeof editor): boolean })
+						.ownsOverlayFocusTarget?.(editor) === true,
+				);
+				if (!overlayOwnsFocus) {
+					const chips = (editor as CustomEditor & { composerChips?(): readonly unknown[] }).composerChips?.();
+					if (chips !== undefined) hasAttachments = chips.length > 0;
+				}
 			}
 			return { render: () => [], invalidate: () => {} };
 		});

@@ -2376,6 +2376,7 @@ function makeOmpFake(opts: {
 	/** Omit the hasUI key entirely (context with neither host marker — B9). */
 	omitHasUI?: boolean;
 	theme?: { symbol(key: string): string };
+	widgetTui?: unknown;
 	confirmResult?:
 		| boolean
 		| Promise<boolean>
@@ -2608,10 +2609,11 @@ function makeOmpFake(opts: {
 			setEditorText,
 			setWidget: (
 				_key: string,
-				content: string[] | undefined,
+				content: string[] | ((tui: unknown) => unknown) | undefined,
 				_options?: { placement?: string },
 			) => {
-				widgetContent = content;
+				if (typeof content === "function") content(opts.widgetTui);
+				else widgetContent = content;
 			},
 			...(opts.composerOnly
 				? {}
@@ -5645,6 +5647,52 @@ describe("enhance key handling (onTerminalInput)", () => {
 		await sleep(0);
 		expect(fake.calls.ompComplete).toHaveLength(1);
 		expect(fake.editorText).toBe("Review the second configuration file.");
+	});
+
+	test("EN20-omp: the production attachment probe follows editor focus beside a visible sheet", async () => {
+		const entry = "./omp18/next-prompt.ts";
+		const { default: install }: { default: typeof import("./src/entry-pi.ts").default } =
+			await import(entry);
+		const draft = "/enhance Fix PR #123";
+		const makeEditor = () => Object.assign(Object.create(CustomEditor.prototype), {
+			getText: () => draft,
+			composerChips: () => [],
+		}) as CustomEditor;
+		const composer = makeEditor();
+		const overlayEditor = makeEditor();
+		let focused = overlayEditor;
+		const tui = {
+			getFocused: () => focused,
+			hasOverlay: () => true,
+			overlayStack: [{ component: overlayEditor as object }],
+		};
+		const fake = makeOmpFake({
+			widgetTui: tui,
+			completeSimpleResult: textReply("Fix the regression in PR #123."),
+		});
+		install(fake.pi);
+		ensureTestEnabled();
+		await fake.handlers.get("session_start")!({}, fake.ctx);
+		fake.setEditorText(draft);
+
+		fake.inputHandler!(ENHANCE_KEY);
+		await sleep(0);
+		expect(fake.calls.ompComplete).toHaveLength(0);
+		expect(fake.editorText).toBe(draft);
+
+		tui.overlayStack[0]!.component = {
+			ownsOverlayFocusTarget: (target: object) => target === overlayEditor,
+		};
+		fake.inputHandler!(ENHANCE_KEY);
+		await sleep(0);
+		expect(fake.calls.ompComplete).toHaveLength(0);
+		expect(fake.editorText).toBe(draft);
+
+		focused = composer;
+		fake.inputHandler!(ENHANCE_KEY);
+		await sleep(0);
+		expect(fake.calls.ompComplete).toHaveLength(1);
+		expect(fake.editorText).toBe("Fix the regression in PR #123.");
 	});
 });
 
