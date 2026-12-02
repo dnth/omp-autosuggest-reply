@@ -104,10 +104,10 @@ Run each sequence in `widget`, `ghost`, and `both`:
 
 ### Editor integration (Pi / OMP 18)
 
-For the two coexistence checks, add `--extension "/absolute/path/to/other-editor.ts"`
-to the Pi or OMP 18 candidate launch command alongside the next-prompt entry.
-Use `"enabled": false` and `"renderMode": "ghost"` for next-prompt. Confirm
-the other extension owns the input editor before running `/autosuggest-reply on`.
+For the Pi coexistence check, add `--extension "/absolute/path/to/other-editor.ts"`
+to the Pi candidate launch command alongside the next-prompt entry. Use
+`"enabled": false` and `"renderMode": "ghost"` for next-prompt. Confirm the
+other extension owns the input editor before running `/autosuggest-reply on`.
 
 - [ ] IME input and wide Unicode cursor placement (CJK/emoji) work with the
   ghost installed; the cursor block stays on the correct grapheme.
@@ -123,9 +123,10 @@ the other extension owns the input editor before running `/autosuggest-reply on`
   about the existing editor and tries ghost mode. If ghost rendering fails
   while next-prompt owns the editor, it restores the prior editor and shows
   suggestions in the widget.
-- [ ] **OMP 18.22.2.** Start with another custom editor installed. Next-prompt
-  warns about the existing editor and tries ghost mode. If ghost rendering
-  fails, it restores the default editor and shows suggestions in the widget.
+- [ ] **OMP 18.22.2.** Start with next-prompt in ghost mode and confirm a
+  suggestion renders inline. Run `/autosuggest-reply off` and confirm the
+  default editor is restored. If ghost rendering fails, confirm next-prompt
+  restores the default editor and shows suggestions in the widget.
 
 ### Model / lifecycle error paths
 
