@@ -106,7 +106,7 @@ export type HostAdapter = HostMetrics & {
 	/** Host normalizer for configured key ids (OMP 19 `canonicalKeyId`). */
 	canonicalKeyId?(keyId: string): string;
 	isDeleteKey?(keyId: string, raw: string): boolean;
-	hasEditorAttachments?(ui: HostCtx["ui"]): boolean;
+	hasEditorAttachments?(ui: HostCtx["ui"]): boolean | undefined;
 } & (
 	| { CustomEditor: abstract new (...args: never[]) => object; cursorMarker: string }
 	| { CustomEditor?: never; cursorMarker?: never }
@@ -3391,16 +3391,18 @@ function nextPromptExtension(pi: ExtensionAPI): void {
 							(!/^\w/.test(glyph) || !/[\w./-]$/.test(prefix.slice(0, -glyph.length)));
 					}),
 				);
-			if (
-				hasAttachment(text) || hasAttachment(editorText) ||
-				(/ #[1-9]\d*/.test(editorText) && currentHost().hasEditorAttachments?.(ctx.ui))
-			) {
+			const probeAttachments = currentHost().hasEditorAttachments;
+			const attachmentState = probeAttachments && / #[1-9]\d*/.test(editorText)
+				? probeAttachments(ctx.ui)
+				: false;
+			if (hasAttachment(text) || hasAttachment(editorText) || attachmentState === true) {
 				ctx.ui.notify(
 					"next-prompt: enhance skipped: the draft holds a collapsed paste or attachment; expand or remove it first",
 					"info",
 				);
 				return;
 			}
+			if (attachmentState === undefined) return;
 		}
 		let request = buildEnhanceRequest(
 			text,

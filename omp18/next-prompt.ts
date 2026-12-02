@@ -40,10 +40,13 @@ const adapter: HostAdapter = {
 			): void;
 		};
 		const key = "next-prompt-attachment-check";
-		let hasAttachments = false;
+		let hasAttachments: boolean | undefined;
 		widgetUI.setWidget(key, (tui) => {
-			const editor = tui.getFocused() as { composerChips?(): readonly unknown[] } | null;
-			hasAttachments = (editor?.composerChips?.().length ?? 0) > 0;
+			const editor = tui.getFocused();
+			if (!tui.hasOverlay() && editor instanceof CustomEditor && editor.getText() === ui.getEditorText()) {
+				const chips = (editor as CustomEditor & { composerChips?(): readonly unknown[] }).composerChips?.();
+				if (chips !== undefined) hasAttachments = chips.length > 0;
+			}
 			return { render: () => [], invalidate: () => {} };
 		});
 		widgetUI.setWidget(key);

@@ -1868,10 +1868,14 @@ function nextPromptExtension(pi) {
         const prefix = draft.slice(0, index);
         return prefix.endsWith(glyph) && (!/^\w/.test(glyph) || !/[\w./-]$/.test(prefix.slice(0, -glyph.length)));
       }));
-      if (hasAttachment(text) || hasAttachment(editorText) || / #[1-9]\d*/.test(editorText) && currentHost().hasEditorAttachments?.(ctx.ui)) {
+      const probeAttachments = currentHost().hasEditorAttachments;
+      const attachmentState = probeAttachments && / #[1-9]\d*/.test(editorText) ? probeAttachments(ctx.ui) : false;
+      if (hasAttachment(text) || hasAttachment(editorText) || attachmentState === true) {
         ctx.ui.notify("next-prompt: enhance skipped: the draft holds a collapsed paste or attachment; expand or remove it first", "info");
         return;
       }
+      if (attachmentState === undefined)
+        return;
     }
     let request = buildEnhanceRequest(text, config.enhanceSystemPrompt, step?.mode);
     if (request.explicit && request.body.trim().length === 0) {
